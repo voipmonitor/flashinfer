@@ -234,12 +234,116 @@ def b33_st_shared_v4_u32(
 
 
 @dsl_user_op
+def b33_ld_na_v4_u32(addr: Int64, *, loc=None, ip=None) -> Tuple[Uint32, Uint32, Uint32, Uint32]:
+    """L1::no_allocate streaming load WITHOUT L2::evict_first (bypasses L1, caches hot experts in L2)."""
+    res = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32(), T.i32(), T.i32()]),
+        [Int64(addr).ir_value(loc=loc, ip=ip)],
+        "ld.global.nc.L1::no_allocate.v4.b32 {$0, $1, $2, $3}, [$4];",
+        "=r,=r,=r,=r,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Uint32(llvm.extractvalue(T.i32(), res, [0], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), res, [1], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), res, [2], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), res, [3], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def b33_ld_na_v2_u32(addr: Int64, *, loc=None, ip=None) -> Tuple[Uint32, Uint32]:
+    """L1::no_allocate 8B load WITHOUT L2::evict_first."""
+    res = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32(), T.i32()]),
+        [Int64(addr).ir_value(loc=loc, ip=ip)],
+        "ld.global.nc.L1::no_allocate.v2.b32 {$0, $1}, [$2];",
+        "=r,=r,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return (
+        Uint32(llvm.extractvalue(T.i32(), res, [0], loc=loc, ip=ip)),
+        Uint32(llvm.extractvalue(T.i32(), res, [1], loc=loc, ip=ip)),
+    )
+
+
+@dsl_user_op
+def b33_ld_na_u32(addr: Int64, *, loc=None, ip=None) -> Uint32:
+    """L1::no_allocate 4B load WITHOUT L2::evict_first."""
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [Int64(addr).ir_value(loc=loc, ip=ip)],
+            "ld.global.nc.L1::no_allocate.b32 $0, [$1];",
+            "=r,l",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
 def b33_red_add_f32(addr: Int64, val: Float32, *, loc=None, ip=None) -> None:
     llvm.inline_asm(
         None,
         [Int64(addr).ir_value(loc=loc, ip=ip), Float32(val).ir_value(loc=loc, ip=ip)],
         "red.global.add.f32 [$0], $1;",
         "l,f",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def b33_red_add_v2_f32(addr: Int64, f0: Float32, f1: Float32, *, loc=None, ip=None) -> None:
+    """SM120 native 8B vectorized atomic float2 reduction (REDG.E.ADD.F32x2)."""
+    llvm.inline_asm(
+        None,
+        [
+            Int64(addr).ir_value(loc=loc, ip=ip),
+            Float32(f0).ir_value(loc=loc, ip=ip),
+            Float32(f1).ir_value(loc=loc, ip=ip),
+        ],
+        "red.relaxed.gpu.global.add.v2.f32 [$0], {$1, $2};",
+        "l,f,f",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def b33_red_add_v4_f32(
+    addr: Int64, f0: Float32, f1: Float32, f2: Float32, f3: Float32, *, loc=None, ip=None
+) -> None:
+    """SM120 native 16B vectorized atomic float4 reduction (REDG.E.ADD.F32x4)."""
+    llvm.inline_asm(
+        None,
+        [
+            Int64(addr).ir_value(loc=loc, ip=ip),
+            Float32(f0).ir_value(loc=loc, ip=ip),
+            Float32(f1).ir_value(loc=loc, ip=ip),
+            Float32(f2).ir_value(loc=loc, ip=ip),
+            Float32(f3).ir_value(loc=loc, ip=ip),
+        ],
+        "red.relaxed.gpu.global.add.v4.f32 [$0], {$1, $2, $3, $4};",
+        "l,f,f,f,f",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -1419,7 +1523,13 @@ __all__ = [
     "b33_cvt_f32_s32",
     "b33_shfl_xor_i32",
     "b33_pack_s8x4_rne_f32",
+    "b33_swar_neg_u7x4",
+    "b33_hyb_d2_unpack_2pairs_s8_fullsign",
+    "bvt33_ldg_n32k64_raw",
+    "bvt33_halo_n32k64_const",
+    "bvt33_load_codebook_smem_v4_s8_fullsign",
     "bvt33_unpack_n32k64_s8_ni",
+    "bvt33_unpack_n32k64_s8_fullsign_ni",
     "bvt33_dp4a_n32k64_s8_ni",
 ]
 
@@ -2041,8 +2151,9 @@ def b33_hyb_d2_unpack_2pairs_s8(
         f"  shr.u32 t1, h1, {srb_i}; and.b32 t1, t1, {bm_i}; add.u32 t1, $3, t1;\n"
         "  ld.shared.u16 q0, [t0];\n"
         "  ld.shared.u16 q1, [t1];\n"
-        "  shr.u32 h0, h0, 30; mul.lo.u32 t0, h0, 0x0081;\n"
-        "  shr.u32 h1, h1, 30; mad.lo.u32 t0, h1, 0x00810000, t0;\n"
+        "  shr.u32 h1, h1, 30;\n"
+        "  shf.l.wrap.b32 h0, h0, h1, 2;\n"
+        "  mul.lo.u32 t0, h0, 0x00204081;\n"
         "  and.b32 t0, t0, 0x01010101;\n"
         "  sub.u32 t0, 0x80808080, t0;\n"
         "  mov.b32 p0, {q0, q1};\n"
@@ -2234,7 +2345,11 @@ def b33_pack_s8x4_rne_f32(
     loc=None,
     ip=None,
 ) -> Uint32:
-    """Scale 4 FP32 values by inv_scale, round-to-nearest-even, clamp symmetrically to [-127, 127], pack to u32."""
+    """Scale 4 FP32 values by inv_scale=127/max(|v|,1e-8), round-to-nearest-even, and pack to int8x4 u32.
+
+    Uses SM120 native cvt.pack.sat.s8.s32.b32 (compiles to 2x F2IP.S8.F32.NTZ instead of 19 scalar ops).
+    Since |v_k| <= safe_amax, |v_k * inv_scale| <= 127.00002 << 127.5, so RNE is strictly in [-127, 127].
+    """
     return Uint32(
         llvm.inline_asm(
             T.i32(),
@@ -2249,18 +2364,17 @@ def b33_pack_s8x4_rne_f32(
             {
                 .reg .f32 f0, f1, f2, f3;
                 .reg .s32 i0, i1, i2, i3;
-                .reg .u32 p0, p1;
+                .reg .b32 hi;
                 mul.rn.f32 f0, $1, $5;
                 mul.rn.f32 f1, $2, $5;
                 mul.rn.f32 f2, $3, $5;
                 mul.rn.f32 f3, $4, $5;
-                cvt.rni.s32.f32 i0, f0; min.s32 i0, i0, 127; max.s32 i0, i0, -127;
-                cvt.rni.s32.f32 i1, f1; min.s32 i1, i1, 127; max.s32 i1, i1, -127;
-                cvt.rni.s32.f32 i2, f2; min.s32 i2, i2, 127; max.s32 i2, i2, -127;
-                cvt.rni.s32.f32 i3, f3; min.s32 i3, i3, 127; max.s32 i3, i3, -127;
-                prmt.b32 p0, i0, i1, 0x0040;
-                prmt.b32 p1, i2, i3, 0x0040;
-                prmt.b32 $0, p0, p1, 0x5410;
+                cvt.rni.s32.f32 i0, f0;
+                cvt.rni.s32.f32 i1, f1;
+                cvt.rni.s32.f32 i2, f2;
+                cvt.rni.s32.f32 i3, f3;
+                cvt.pack.sat.s8.s32.b32 hi, i3, i2, 0;
+                cvt.pack.sat.s8.s32.b32 $0, i1, i0, hi;
             }
             """,
             "=r,f,f,f,f,f",
@@ -2326,3 +2440,322 @@ def bvt33_dp4a_n32k64_s8_ni(
     acc = b33_dp4a_s32(acc, b0, x_lo)
     acc = b33_dp4a_s32(acc, b1, x_hi)
     return acc
+
+
+@dsl_user_op
+def b33_swar_neg_u7x4(
+    val: Uint32, bias: cutlass.Constexpr[int], *, loc=None, ip=None
+) -> Uint32:
+    """Carry-free 0-safe 2-op SWAR bytewise negation of 4 u7 values using 0x80/0x7F lane bias."""
+    b = int(bias)
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [Uint32(val).ir_value(loc=loc, ip=ip)],
+            f"{{ .reg .u32 t; add.u32 t, $1, {b}; xor.b32 $0, t, {b}; }}",
+            "=r,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@cute.jit
+def bvt33_load_codebook_smem_v4_s8_fullsign(
+    s_pair: Uint32,
+    lut_ptr: cute.Pointer,
+    lut_row: Int32,
+    tid: Int32,
+    n_threads: cutlass.Constexpr[int],
+    lut_entries: cutlass.Constexpr[int],
+):
+    """Load 8 KiB u7|u7 codebook LUT once and expand in SMEM into 4x (32 KiB) full-sign int8x2 LUT.
+
+    Quadrant layout indexed directly by contiguous h[31 : 30-lb]:
+      quad 0 (s1=0, s0=0): (+q0, +q1) at +0 * row_bytes
+      quad 1 (s1=0, s0=1): (-q0, +q1) at +1 * row_bytes  (bias 0x807F807F)
+      quad 2 (s1=1, s0=0): (+q0, -q1) at +2 * row_bytes  (bias 0x7F807F80)
+      quad 3 (s1=1, s0=1): (-q0, -q1) at +3 * row_bytes  (bias 0x7F7F7F7F)
+    Eliminates 100% of sign-mask and 2's-complement instructions from the inner unpack loop!
+    """
+    n_v4 = int(lut_entries) // 8
+    row_bytes = int(lut_entries) * 2
+    lut_i64 = Int64(lut_ptr.toint()) + Int64(lut_row) * Int64(row_bytes)
+    n_iters = (n_v4 + int(n_threads) - 1) // int(n_threads)
+    q1_off = Uint32(row_bytes)
+    q2_off = Uint32(row_bytes * 2)
+    q3_off = Uint32(row_bytes * 3)
+    for ii in cutlass.range_constexpr(n_iters):
+        idx = tid + Int32(ii * int(n_threads))
+        if cutlass.const_expr(n_v4 % int(n_threads) == 0):
+            v0, v1, v2, v3 = b33_ld_nc_v4_u32(lut_i64 + Int64(idx) * Int64(16))
+            base = s_pair + Uint32(idx << Int32(4))
+            b33_st_shared_v4_u32(base, v0, v1, v2, v3)
+            b33_st_shared_v4_u32(
+                base + q1_off,
+                b33_swar_neg_u7x4(v0, 0x807F807F),
+                b33_swar_neg_u7x4(v1, 0x807F807F),
+                b33_swar_neg_u7x4(v2, 0x807F807F),
+                b33_swar_neg_u7x4(v3, 0x807F807F),
+            )
+            b33_st_shared_v4_u32(
+                base + q2_off,
+                b33_swar_neg_u7x4(v0, 0x7F807F80),
+                b33_swar_neg_u7x4(v1, 0x7F807F80),
+                b33_swar_neg_u7x4(v2, 0x7F807F80),
+                b33_swar_neg_u7x4(v3, 0x7F807F80),
+            )
+            b33_st_shared_v4_u32(
+                base + q3_off,
+                b33_swar_neg_u7x4(v0, 0x7F7F7F7F),
+                b33_swar_neg_u7x4(v1, 0x7F7F7F7F),
+                b33_swar_neg_u7x4(v2, 0x7F7F7F7F),
+                b33_swar_neg_u7x4(v3, 0x7F7F7F7F),
+            )
+        else:
+            if idx < Int32(n_v4):
+                v0, v1, v2, v3 = b33_ld_nc_v4_u32(lut_i64 + Int64(idx) * Int64(16))
+                base = s_pair + Uint32(idx << Int32(4))
+                b33_st_shared_v4_u32(base, v0, v1, v2, v3)
+                b33_st_shared_v4_u32(
+                    base + q1_off,
+                    b33_swar_neg_u7x4(v0, 0x807F807F),
+                    b33_swar_neg_u7x4(v1, 0x807F807F),
+                    b33_swar_neg_u7x4(v2, 0x807F807F),
+                    b33_swar_neg_u7x4(v3, 0x807F807F),
+                )
+                b33_st_shared_v4_u32(
+                    base + q2_off,
+                    b33_swar_neg_u7x4(v0, 0x7F807F80),
+                    b33_swar_neg_u7x4(v1, 0x7F807F80),
+                    b33_swar_neg_u7x4(v2, 0x7F807F80),
+                    b33_swar_neg_u7x4(v3, 0x7F807F80),
+                )
+                b33_st_shared_v4_u32(
+                    base + q3_off,
+                    b33_swar_neg_u7x4(v0, 0x7F7F7F7F),
+                    b33_swar_neg_u7x4(v1, 0x7F7F7F7F),
+                    b33_swar_neg_u7x4(v2, 0x7F7F7F7F),
+                    b33_swar_neg_u7x4(v3, 0x7F7F7F7F),
+                )
+
+
+@dsl_user_op
+def b33_hyb_d2_unpack_2pairs_s8_fullsign(
+    w0: Uint32,
+    w1: Uint32,
+    s_lut: Uint32,
+    win_mask: cutlass.Constexpr[int],
+    srb: cutlass.Constexpr[int],
+    bm: cutlass.Constexpr[int],
+    *,
+    loc=None,
+    ip=None,
+) -> Uint32:
+    """Zero-sign-op 2-pair HYB-INT8 unpack from 4x full-sign SMEM LUT -> 1x u32 (4 signed int8 weights).
+
+    Contiguous bits h[31 : 30-lb] directly index (s1, s0, idx) in the expanded 4*lut_entries table:
+    ZERO shr-30, ZERO mul/mad sign expansion, ZERO SWAR add/xor after LDS!
+    """
+    wm = int(win_mask)
+    srb_i = int(srb)
+    bm_i = int(bm)
+    asm = (
+        "{\n"
+        "  .reg .u32 h0, h1, t0, t1;\n"
+        "  .reg .u16 q0, q1;\n"
+        f"  and.b32 t0, $1, {wm};\n"
+        f"  and.b32 t1, $2, {wm};\n"
+        "  mad.lo.u32 h0, t0, 0x61C86A4D, 0x85EBCA6B;\n"
+        "  mad.lo.u32 h1, t1, 0x61C86A4D, 0x85EBCA6B;\n"
+        f"  shr.u32 t0, h0, {srb_i}; and.b32 t0, t0, {bm_i}; add.u32 t0, $3, t0;\n"
+        f"  shr.u32 t1, h1, {srb_i}; and.b32 t1, t1, {bm_i}; add.u32 t1, $3, t1;\n"
+        "  ld.shared.u16 q0, [t0];\n"
+        "  ld.shared.u16 q1, [t1];\n"
+        "  mov.b32 $0, {q0, q1};\n"
+        "}"
+    )
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [
+                Uint32(w0).ir_value(loc=loc, ip=ip),
+                Uint32(w1).ir_value(loc=loc, ip=ip),
+                Uint32(s_lut).ir_value(loc=loc, ip=ip),
+            ],
+            asm,
+            "=r,r,r,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@cute.jit
+def bvt33_unpack_n32k64_s8_fullsign_ni(
+    sl,
+    s_lut: Uint32,
+    ni: cutlass.Constexpr[int],
+    rate: cutlass.Constexpr[int],
+    base_bit: cutlass.Constexpr[int] = 0,
+    lut_entries: cutlass.Constexpr[int] = 4096,
+    rate_s_bits_packed: cutlass.Constexpr[int] = N32K64_DEFAULT_SBITS_PACKED,
+):
+    """Decode row ni (0..3) from N32K64 slice -> (b0, b1) u32 pair using 4x full-sign SMEM LUT."""
+    win_bits = n32k64_win_bits(int(rate), int(rate_s_bits_packed))
+    win_mask = (1 << win_bits) - 1
+    p0_idx = int(ni) * 4
+    w0 = _extract_n32k64_win(sl, p0_idx + 0, rate, base_bit, rate_s_bits_packed)
+    w1 = _extract_n32k64_win(sl, p0_idx + 1, rate, base_bit, rate_s_bits_packed)
+    w2 = _extract_n32k64_win(sl, p0_idx + 2, rate, base_bit, rate_s_bits_packed)
+    w3 = _extract_n32k64_win(sl, p0_idx + 3, rate, base_bit, rate_s_bits_packed)
+    eff_entries = int(lut_entries)
+    lb = eff_entries.bit_length() - 1
+    srb = 29 - lb
+    bm = ((eff_entries * 4) - 1) << 1
+    b0 = b33_hyb_d2_unpack_2pairs_s8_fullsign(w0, w1, s_lut, win_mask, srb, bm)
+    b1 = b33_hyb_d2_unpack_2pairs_s8_fullsign(w2, w3, s_lut, win_mask, srb, bm)
+    return b0, b1
+
+
+@cute.jit
+def bvt33_ldg_n32k64_raw(
+    sb_ptr: Int64,
+    lane: Int32,
+    rate: cutlass.Constexpr[int],
+    l2_policy: Uint64,
+    use_noalloc: cutlass.Constexpr[bool] = True,
+    evict_first: cutlass.Constexpr[bool] = True,
+):
+    """Issue raw coalesced LDG.E.128/64/32 weight loads for one (N32, K64) superblock (NO shfl stall).
+
+    When use_noalloc=True and evict_first=False, emits ld.global.nc.L1::no_allocate (bypasses L1,
+    keeps hot Zipf experts resident in GB202's 96 MiB L2 across consecutive M16/M128 tiles).
+    """
+    r = int(rate)
+    l64 = Int64(lane)
+    if cutlass.const_expr(r == RATE_150):
+        if cutlass.const_expr(use_noalloc and evict_first):
+            w0, w1 = b33_ld_na_evict_v2_u32(sb_ptr + (l64 << Int64(3)), l2_policy)
+            w2 = b33_ld_na_evict_u32(sb_ptr + Int64(256) + (l64 << Int64(2)), l2_policy)
+        elif cutlass.const_expr(use_noalloc):
+            w0, w1 = b33_ld_na_v2_u32(sb_ptr + (l64 << Int64(3)))
+            w2 = b33_ld_na_u32(sb_ptr + Int64(256) + (l64 << Int64(2)))
+        else:
+            w0, w1 = b3_ld_cs_v2_u32(sb_ptr + (l64 << Int64(3)))
+            w2 = b3_ld_cs_u32(sb_ptr + Int64(256) + (l64 << Int64(2)))
+        return (w0, w1, w2)
+    elif cutlass.const_expr(r == RATE_200):
+        if cutlass.const_expr(use_noalloc and evict_first):
+            w0, w1, w2, w3 = b33_ld_na_evict_v4_u32(sb_ptr + (l64 << Int64(4)), l2_policy)
+        elif cutlass.const_expr(use_noalloc):
+            w0, w1, w2, w3 = b33_ld_na_v4_u32(sb_ptr + (l64 << Int64(4)))
+        else:
+            w0, w1, w2, w3 = b3_ld_cs_v4_u32(sb_ptr + (l64 << Int64(4)))
+        return (w0, w1, w2, w3)
+    elif cutlass.const_expr(r == RATE_250):
+        if cutlass.const_expr(use_noalloc and evict_first):
+            w0, w1, w2, w3 = b33_ld_na_evict_v4_u32(sb_ptr + (l64 << Int64(4)), l2_policy)
+            w4 = b33_ld_na_evict_u32(sb_ptr + Int64(512) + (l64 << Int64(2)), l2_policy)
+        elif cutlass.const_expr(use_noalloc):
+            w0, w1, w2, w3 = b33_ld_na_v4_u32(sb_ptr + (l64 << Int64(4)))
+            w4 = b33_ld_na_u32(sb_ptr + Int64(512) + (l64 << Int64(2)))
+        else:
+            w0, w1, w2, w3 = b3_ld_cs_v4_u32(sb_ptr + (l64 << Int64(4)))
+            w4 = b3_ld_cs_u32(sb_ptr + Int64(512) + (l64 << Int64(2)))
+        return (w0, w1, w2, w3, w4)
+    elif cutlass.const_expr(r == RATE_300):
+        if cutlass.const_expr(use_noalloc and evict_first):
+            w0, w1, w2, w3 = b33_ld_na_evict_v4_u32(sb_ptr + (l64 << Int64(4)), l2_policy)
+            w4, w5 = b33_ld_na_evict_v2_u32(sb_ptr + Int64(512) + (l64 << Int64(3)), l2_policy)
+        elif cutlass.const_expr(use_noalloc):
+            w0, w1, w2, w3 = b33_ld_na_v4_u32(sb_ptr + (l64 << Int64(4)))
+            w4, w5 = b33_ld_na_v2_u32(sb_ptr + Int64(512) + (l64 << Int64(3)))
+        else:
+            w0, w1, w2, w3 = b3_ld_cs_v4_u32(sb_ptr + (l64 << Int64(4)))
+            w4, w5 = b3_ld_cs_v2_u32(sb_ptr + Int64(512) + (l64 << Int64(3)))
+        return (w0, w1, w2, w3, w4, w5)
+    elif cutlass.const_expr(r == RATE_350):
+        if cutlass.const_expr(use_noalloc and evict_first):
+            w0, w1, w2, w3 = b33_ld_na_evict_v4_u32(sb_ptr + (l64 << Int64(4)), l2_policy)
+            w4, w5 = b33_ld_na_evict_v2_u32(sb_ptr + Int64(512) + (l64 << Int64(3)), l2_policy)
+            w6 = b33_ld_na_evict_u32(sb_ptr + Int64(768) + (l64 << Int64(2)), l2_policy)
+        elif cutlass.const_expr(use_noalloc):
+            w0, w1, w2, w3 = b33_ld_na_v4_u32(sb_ptr + (l64 << Int64(4)))
+            w4, w5 = b33_ld_na_v2_u32(sb_ptr + Int64(512) + (l64 << Int64(3)))
+            w6 = b33_ld_na_u32(sb_ptr + Int64(768) + (l64 << Int64(2)))
+        else:
+            w0, w1, w2, w3 = b3_ld_cs_v4_u32(sb_ptr + (l64 << Int64(4)))
+            w4, w5 = b3_ld_cs_v2_u32(sb_ptr + Int64(512) + (l64 << Int64(3)))
+            w6 = b3_ld_cs_u32(sb_ptr + Int64(768) + (l64 << Int64(2)))
+        return (w0, w1, w2, w3, w4, w5, w6)
+    else:
+        if cutlass.const_expr(use_noalloc and evict_first):
+            w0, w1, w2, w3 = b33_ld_na_evict_v4_u32(sb_ptr + (l64 << Int64(4)), l2_policy)
+            w4, w5, w6, w7 = b33_ld_na_evict_v4_u32(sb_ptr + Int64(512) + (l64 << Int64(4)), l2_policy)
+        elif cutlass.const_expr(use_noalloc):
+            w0, w1, w2, w3 = b33_ld_na_v4_u32(sb_ptr + (l64 << Int64(4)))
+            w4, w5, w6, w7 = b33_ld_na_v4_u32(sb_ptr + Int64(512) + (l64 << Int64(4)))
+        else:
+            w0, w1, w2, w3 = b3_ld_cs_v4_u32(sb_ptr + (l64 << Int64(4)))
+            w4, w5, w6, w7 = b3_ld_cs_v4_u32(sb_ptr + Int64(512) + (l64 << Int64(4)))
+        return (w0, w1, w2, w3, w4, w5, w6, w7)
+
+
+@cute.jit
+def bvt33_halo_n32k64_const(
+    raw,
+    lane: Int32,
+    rate: cutlass.Constexpr[int],
+):
+    """Complete shfl.sync.idx.b32 halo grab on raw LDG tuple -> (sl_a, sl_b)."""
+    r = int(rate)
+    src_lane = (lane & Int32(0x1C)) | ((lane + Int32(1)) & Int32(3))
+    if cutlass.const_expr(r == RATE_150):
+        w0, w1, w2 = raw
+        ab0 = b3_prmt(w0, w1, Uint32(0x7610))
+        halo_ab = b33_shfl_idx_u32(ab0, src_lane)
+        a1 = b3_prmt(w1, halo_ab, Uint32(0x5410))
+        halo_b = halo_ab >> Uint32(16)
+        return (w0, a1), (w1, w2, halo_b)
+    elif cutlass.const_expr(r == RATE_200):
+        w0, w1, w2, w3 = raw
+        ab0 = b3_prmt(w0, w2, Uint32(0x5410))
+        halo_ab = b33_shfl_idx_u32(ab0, src_lane)
+        halo_a = halo_ab & Uint32(0xFFFF)
+        halo_b = halo_ab >> Uint32(16)
+        return (w0, w1, halo_a), (w2, w3, halo_b)
+    elif cutlass.const_expr(r == RATE_250):
+        w0, w1, w2, w3, w4 = raw
+        ab0 = b3_prmt(w0, w2, Uint32(0x7610))
+        halo_ab = b33_shfl_idx_u32(ab0, src_lane)
+        a2 = b3_prmt(w2, halo_ab, Uint32(0x5410))
+        halo_b = halo_ab >> Uint32(16)
+        return (w0, w1, a2), (w2, w3, w4, halo_b)
+    elif cutlass.const_expr(r == RATE_300):
+        w0, w1, w2, w3, w4, w5 = raw
+        ab0 = b3_prmt(w0, w3, Uint32(0x5410))
+        halo_ab = b33_shfl_idx_u32(ab0, src_lane)
+        halo_a = halo_ab & Uint32(0xFFFF)
+        halo_b = halo_ab >> Uint32(16)
+        return (w0, w1, w2, halo_a), (w3, w4, w5, halo_b)
+    elif cutlass.const_expr(r == RATE_350):
+        w0, w1, w2, w3, w4, w5, w6 = raw
+        ab0 = b3_prmt(w0, w3, Uint32(0x7610))
+        halo_ab = b33_shfl_idx_u32(ab0, src_lane)
+        a3 = b3_prmt(w3, halo_ab, Uint32(0x5410))
+        halo_b = halo_ab >> Uint32(16)
+        return (w0, w1, w2, a3), (w3, w4, w5, w6, halo_b)
+    else:
+        w0, w1, w2, w3, w4, w5, w6, w7 = raw
+        ab0 = b3_prmt(w0, w4, Uint32(0x5410))
+        halo_ab = b33_shfl_idx_u32(ab0, src_lane)
+        halo_a = halo_ab & Uint32(0xFFFF)
+        halo_b = halo_ab >> Uint32(16)
+        return (w0, w1, w2, w3, halo_a), (w4, w5, w6, w7, halo_b)

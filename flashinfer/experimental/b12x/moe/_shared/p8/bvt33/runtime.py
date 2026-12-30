@@ -66,6 +66,7 @@ from b12x.moe._shared.p8.bvt33.kernels_int8 import (
     M16_W1_4W_INT8_BASE_SMEM_U32,
     M16_W1_8W_INT8_BASE_SMEM_U32,
     M16_W2_INT8_BASE_SMEM_U32,
+    M16_W2_8W_INT8_BASE_SMEM_U32,
     WS_FC1_INT8_BASE_SMEM_U32,
     WS_FC2_INT8_BASE_SMEM_U32,
     Bvt33DecW1N16Int8Kernel,
@@ -76,6 +77,7 @@ from b12x.moe._shared.p8.bvt33.kernels_int8 import (
     Bvt33M16W1Fused4WarpInt8Kernel,
     Bvt33M16W1Fused8WarpInt8Kernel,
     Bvt33M16W2Int8Kernel,
+    Bvt33M16W2_8WInt8Kernel,
     Bvt33PrepAInt8Kernel,
     Bvt33PrepInterInt8Kernel,
     Bvt33WsFc1M128SiluInt8Kernel,
@@ -106,7 +108,7 @@ from b12x.moe._shared.p8.bvt33.lut import (
     validate_pair8k_expert_rates,
 )
 
-BVT33_COMPILE_VERSION = 35
+BVT33_COMPILE_VERSION = 42
 _SM120_MAX_SMEM_BYTES = 99 * 1024
 BVT33_PROGRAM_FACTORY = __name__ + ":compile_bvt33_programs"
 
@@ -260,6 +262,7 @@ def _compile_bvt33_bundle(
             )
 
         if alpha == "int8":
+            use_noalloc = True
             prep_a = _c(
                 "prep_a_int8",
                 Bvt33PrepAInt8Kernel(
@@ -436,8 +439,8 @@ def _compile_bvt33_bundle(
                 1,
             )
             m16_w2 = _c(
-                "m16_w2_int8",
-                Bvt33M16W2Int8Kernel(
+                "m16_w2_8w_int8",
+                Bvt33M16W2_8WInt8Kernel(
                     hidden=hidden,
                     inter=intermediate,
                     out_is_fp16=True,
@@ -445,12 +448,11 @@ def _compile_bvt33_bundle(
                     per_rate_lut=per_rate_lut,
                     use_noalloc=use_noalloc,
                     use_pdl=use_pdl,
-                    max_rregcount=max(int(m16_w2_max_regs), 128),
+                    max_rregcount=128,
                     rate_s_bits_packed=rate_s_bits_packed,
                 ),
                 13,
                 1,
-                ptxas_extra="-O2",
             )
             reduce_topk = _c(
                 "reduce_topk",
@@ -1492,16 +1494,17 @@ class Bvt33Pair8kNativeTPMoE:
 
         # Enforce SM120 99 KiB SMEM ceiling derived from the exact kernel SMEM layouts.
         lut_u32 = self.lut_entries // 2
+        lut_u32_fs = (self.lut_entries * 2) if self.lut_entries <= 4096 else lut_u32
         if self.alphabet == "int8":
             max_smem_bytes = (
                 max(
                     dec_w1_int8_smem_u32(self.hidden, self.lut_entries),
                     dec_w2_int8_smem_u32(self.intermediate, self.lut_entries),
                     M16_W1_4W_INT8_BASE_SMEM_U32 + lut_u32,
-                    M16_W1_8W_INT8_BASE_SMEM_U32 + lut_u32,
-                    M16_W2_INT8_BASE_SMEM_U32 + lut_u32,
-                    WS_FC1_INT8_BASE_SMEM_U32 + lut_u32,
-                    WS_FC2_INT8_BASE_SMEM_U32 + lut_u32,
+                    M16_W1_8W_INT8_BASE_SMEM_U32 + lut_u32_fs,
+                    M16_W2_8W_INT8_BASE_SMEM_U32 + lut_u32_fs,
+                    WS_FC1_INT8_BASE_SMEM_U32 + lut_u32_fs,
+                    WS_FC2_INT8_BASE_SMEM_U32 + lut_u32_fs,
                 )
                 * 4
             )
@@ -1843,7 +1846,15 @@ class Bvt33Pair8kNativeTPMoE:
                     split_k_w1 = int(force_dec_split_k)
                     if split_k_w1 <= 0 and self.tile_layout in ("hyb_4x32", "hyb_n32k64") and R <= 16 and rep_w1 == 1:
                         gx = (self.intermediate + 31) // 32
-                        if gx * R < eff_sms:
+                        if is_int8 and (self.hidden // 64) >= 8:
+                            # Exact 0-ULP associative Int32 Split-K: fill 1 wave (<= 5 CTAs/SM) to eliminate tail waves!
+                            if gx * R * 4 <= eff_sms * 5:
+                                split_k_w1 = 4
+                            elif gx * R * 2 <= eff_sms * 5:
+                                split_k_w1 = 2
+                            else:
+                                split_k_w1 = 1
+                        elif gx * R < eff_sms:
                             split_k_w1 = 4 if (gx * R * 2 < eff_sms and (self.hidden // 64) >= 8) else 2
                         else:
                             split_k_w1 = 1
@@ -1971,10 +1982,15 @@ class Bvt33Pair8kNativeTPMoE:
                     Int32(M),
                     stream,
                 )
-                # Empirically optimal GB202 schedule: 8W beats 4W on M=16..24; 4W wins on M=8..15 & M>=32 (96-100.6% GDDR7 peak)
-                use_4w = (not self.gated) or (force_m16_w1 == "4w") or (
-                    force_m16_w1 == "" and (M < 16 or M >= self.m16_w1_4w_min_m)
-                )
+                # Empirically optimal GB202 schedule:
+                # - HYB-INT8: 8W with 32 KiB full-sign LUT (2 CTAs/SM = 16W/SM) beats 4W across ALL M=16..1024!
+                # - HYB-E4M3: 8W beats 4W on M=16..24; 4W wins on M=8..15 & M>=32
+                if is_int8:
+                    use_4w = (not self.gated) or (force_m16_w1 == "4w")
+                else:
+                    use_4w = (not self.gated) or (force_m16_w1 == "4w") or (
+                        force_m16_w1 == "" and (M < 16 or M >= self.m16_w1_4w_min_m)
+                    )
                 if is_int8:
                     p_if16 = _ptr(v("d_inter_fp16"))
                     if use_4w:
@@ -2066,7 +2082,7 @@ class Bvt33Pair8kNativeTPMoE:
                     p_tcnt,
                     p_meta,
                     p_rt,
-                    Int32(eff_sms * self.m16_w2_ctas_per_sm),
+                    Int32(eff_sms * (2 if is_int8 else self.m16_w2_ctas_per_sm)),
                     stream,
                 )
             else:
