@@ -177,8 +177,8 @@ def test_bvt33_contracts_bounds_alphabet_and_scratch_guards(monkeypatch):
     # Static SMEM / geometry / swiglu_limit validation.
     for kwargs, match in (
         (
-            {"experts": 513, "hidden": 512, "inter": 256, "swiglu_limit": 10.0},
-            "experts <= 512",
+            {"experts": 1025, "hidden": 512, "inter": 256, "swiglu_limit": 10.0},
+            "experts <= 1024",
         ),
         (
             {"experts": 8, "hidden": 8320, "inter": 256, "swiglu_limit": 10.0},
@@ -1913,7 +1913,9 @@ def _golden_bvt33_hyb_int8_forward_py(
                 else:
                     gc = g
                     uc = u
-                if rt.activation == "silu":
+                if rt.activation == "situ":
+                    act = (4.0 * np.tanh(g * 0.25) * (1.0 / (1.0 + np.exp(-np.clip(g, -60.0, 60.0))))) * (25.0 * np.tanh(u * 0.04))
+                elif rt.activation == "silu":
                     act = (gc / (1.0 + np.exp(-gc))) * uc
                 else:
                     r = np.maximum(gc, 0.0)
@@ -2405,3 +2407,83 @@ def test_bvt33_hyb_int8_all_rates_regimes_splitk_and_prepacked_cuda(use_pdl: boo
                 out_ug.cpu().float().flatten(), ref_ug.flatten(), dim=0
             ).item()
             assert cos_ug > 0.998, f"HYB-INT8 ungated reg={reg} mismatch: cos={cos_ug:.6f}"
+
+
+@pytest.mark.skipif(not _is_sm12x(), reason="Requires Blackwell SM120/SM121 GPU")
+def test_bvt33_hyb_int8_kimi_situ_e896_topk16_cuda():
+    """Exact Kimi-K3.1-Pro TP=8 Latent-MoE shape (E=896, H=3584, I=384, topk=16, SiTU, HYB-INT8) across Regimes 0/1/2."""
+    dev = torch.device("cuda:0")
+    rt, _ = _make_synthetic_bvt33_hyb_int8_runtime(
+        experts=896,
+        hidden=3584,
+        inter=384,
+        topk=16,
+        device=dev,
+        gated=True,
+        activation="situ",
+        swiglu_limit=0.0,
+        regime1_max_m=128,
+        use_pdl=True,
+    )
+    assert rt.experts == 896 and rt.activation == "situ" and rt.alphabet == "int8"
+
+    max_m = 160
+    progs = compile_bvt33_programs(rt.program_spec, max_m, 0)
+    rt.install_compiled_programs(progs, max_m, None)
+    scratch = torch.full(
+        (bvt33_capacity_scratch_nbytes(rt.program_spec, max_m),),
+        0x7F,
+        dtype=torch.uint8,
+        device=dev,
+    )
+
+    # M=1 (R=16 -> Regime 0 SplitK), exercising high expert indices > 512 (512..895)!
+    torch.manual_seed(89601)
+    x1 = torch.randn((1, 3584), dtype=torch.bfloat16, device=dev) * 0.5
+    ids1 = torch.tensor(
+        [[0, 17, 63, 128, 255, 384, 511, 512, 513, 640, 700, 767, 800, 850, 894, 895]],
+        dtype=torch.int32,
+        device=dev,
+    )
+    w1 = torch.softmax(torch.randn((1, 16), dtype=torch.float32, device=dev), dim=-1)
+    ref1 = _golden_bvt33_hyb_int8_forward_py(rt, x1, w1, ids1)
+    assert torch.isfinite(ref1).all()
+
+    out_r0_sk1 = torch.empty((1, 3584), dtype=torch.bfloat16, device=dev)
+    out_r0_sk2 = torch.empty((1, 3584), dtype=torch.bfloat16, device=dev)
+    out_r1_4w = torch.empty((1, 3584), dtype=torch.bfloat16, device=dev)
+    out_r1_8w = torch.empty((1, 3584), dtype=torch.bfloat16, device=dev)
+    out_r2 = torch.empty((1, 3584), dtype=torch.bfloat16, device=dev)
+
+    rt(x1, w1, ids1, out_r0_sk1, scratch=scratch, force_regime=0, force_dec_split_k=1)
+    scratch.fill_(0x7F)
+    rt(x1, w1, ids1, out_r0_sk2, scratch=scratch, force_regime=0, force_dec_split_k=2)
+    scratch.fill_(0x7F)
+    rt(x1, w1, ids1, out_r1_4w, scratch=scratch, force_regime=1, force_m16_w1="4w")
+    scratch.fill_(0x7F)
+    rt(x1, w1, ids1, out_r1_8w, scratch=scratch, force_regime=1, force_m16_w1="8w")
+    scratch.fill_(0x7F)
+    rt(x1, w1, ids1, out_r2, scratch=scratch, force_regime=2)
+    torch.cuda.synchronize()
+
+    assert torch.equal(out_r0_sk1, out_r0_sk2), "Kimi HYB-INT8 SplitK=2 not 0-ULP identical to SplitK=1"
+    for label, out_t in (
+        ("R0_sk1", out_r0_sk1),
+        ("R1_4W", out_r1_4w),
+        ("R1_8W", out_r1_8w),
+        ("R2", out_r2),
+    ):
+        assert torch.isfinite(out_t).all(), f"Kimi SiTU {label}: non-finite output"
+        cos = torch.nn.functional.cosine_similarity(
+            out_t.cpu().float().flatten(), ref1.flatten(), dim=0
+        ).item()
+        assert cos > 0.998, f"Kimi SiTU {label} vs golden mismatch: cos={cos:.6f}"
+
+    # Prefill M=160 (> regime1_max_m=128) hitting all 896 experts (including >512)
+    x160 = torch.randn((160, 3584), dtype=torch.bfloat16, device=dev) * 0.25
+    ids160 = torch.randint(0, 896, (160, 16), dtype=torch.int32, device=dev)
+    w160 = torch.softmax(torch.randn((160, 16), dtype=torch.float32, device=dev), dim=-1)
+    out160 = torch.empty((160, 3584), dtype=torch.bfloat16, device=dev)
+    rt(x160, w160, ids160, out160, scratch=scratch)
+    torch.cuda.synchronize()
+    assert torch.isfinite(out160).all() and out160.abs().max().item() > 0.0

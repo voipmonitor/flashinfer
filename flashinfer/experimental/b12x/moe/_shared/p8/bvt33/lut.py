@@ -32,7 +32,7 @@ MAX_LUT_ENTRIES = 16384
 MAX_LUT_BYTES = MAX_LUT_ENTRIES * 2  # 32 KiB
 TILE_LAYOUTS: frozenset[str] = frozenset({"n16k128", "hyb_4x32", "hyb_n32k64"})
 SIGN_XOR_MODES: frozenset[str] = frozenset({"pair_msb", "pair_msb_swap", "none", "hyb_octant", "hyb_octant_dual2", "hash_msb_d2"})
-SUPPORTED_ACTIVATIONS: frozenset[str] = frozenset({"silu", GATED_RELU2, "clamped_relu2"})
+SUPPORTED_ACTIVATIONS: frozenset[str] = frozenset({"silu", GATED_RELU2, "clamped_relu2", "situ"})
 
 PAIR8K_RATE_ID_NAMES: dict[int, str] = {
     0: "r150",

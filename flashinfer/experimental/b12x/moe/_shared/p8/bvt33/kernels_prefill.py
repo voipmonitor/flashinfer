@@ -1060,10 +1060,10 @@ class Bvt33WsFc1M128SiluKernel:
                                             v2 = b3_act_gate(v2, self.activation, self.clamp_scale)
                                             v3 = b3_act_gate(v3, self.activation, self.clamp_scale)
                                         else:
-                                            v0 = b3_act_up(v0, self.clamp_scale)
-                                            v1 = b3_act_up(v1, self.clamp_scale)
-                                            v2 = b3_act_up(v2, self.clamp_scale)
-                                            v3 = b3_act_up(v3, self.clamp_scale)
+                                            v0 = b3_act_up(v0, self.clamp_scale, self.activation)
+                                            v1 = b3_act_up(v1, self.clamp_scale, self.activation)
+                                            v2 = b3_act_up(v2, self.clamp_scale, self.activation)
+                                            v3 = b3_act_up(v3, self.clamp_scale, self.activation)
                                     else:
                                         v0 = b3_act_ungated(v0, self.activation, self.clamp_scale)
                                         v1 = b3_act_ungated(v1, self.activation, self.clamp_scale)

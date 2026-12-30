@@ -106,7 +106,7 @@ from b12x.moe._shared.p8.bvt33.lut import (
     validate_pair8k_expert_rates,
 )
 
-BVT33_COMPILE_VERSION = 34
+BVT33_COMPILE_VERSION = 35
 _SM120_MAX_SMEM_BYTES = 99 * 1024
 BVT33_PROGRAM_FACTORY = __name__ + ":compile_bvt33_programs"
 
@@ -1177,9 +1177,9 @@ class Bvt33Pair8kNativeTPMoE:
                 f"Bvt33Pair8kNativeTPMoE requires finite swiglu_limit >= 0.0; got {self.swiglu_limit}"
             )
         self.clamp_scale = self.swiglu_limit
-        if not (1 <= self.experts <= 512):
+        if not (1 <= self.experts <= 1024):
             raise ValueError(
-                f"Bvt33Pair8kNativeTPMoE requires 1 <= experts <= 512, got {self.experts}"
+                f"Bvt33Pair8kNativeTPMoE requires 1 <= experts <= 1024, got {self.experts}"
             )
         if not (512 <= self.hidden <= 8192 and self.hidden % 128 == 0):
             raise ValueError(

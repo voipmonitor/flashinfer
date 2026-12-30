@@ -214,6 +214,7 @@ class Bvt32RouteGroupKernel:
         use_pdl: bool = True,
     ):
         self.experts = int(experts)
+        self.max_experts = 512 if self.experts <= 512 else 1024
         self.topk = int(topk)
         self.hidden = int(hidden)
         self.tile_m_shift = int(tile_m_shift)
@@ -265,16 +266,23 @@ class Bvt32RouteGroupKernel:
     ):
         if cutlass.const_expr(self.use_pdl):
             cute.arch.griddepcontrol_wait()
-        # SMEM: s_wcnt2[4*512]=2048 u32, s_cnt[512], s_off[512], s_toff_hi[512], s_toff_lo[512], s_wsum_{r,th,tl}[16 each]
-        smem = cute.arch.alloc_smem(Uint32, 4 * 512 + 4 * 512 + 48, alignment=16)
+        # SMEM: s_wcnt2[4*max_e], s_cnt[max_e], s_off[max_e], s_toff_hi[max_e], s_toff_lo[max_e], s_wsum_{r,th,tl}[n_wgroups each]
+        max_e = self.max_experts
+        n_passes = max_e // 256
+        n_wgroups = max_e // 32
+        n_shfl = 4 if max_e == 512 else 5
+        shfl_mask = 0x0000FFFF if max_e == 512 else 0xFFFFFFFF
+        smem = cute.arch.alloc_smem(
+            Uint32, 4 * max_e + 4 * max_e + 3 * n_wgroups, alignment=16
+        )
         s_wcnt2 = shared_ptr_to_u32(smem)
-        s_cnt = s_wcnt2 + Uint32(4 * 512 * 4)
-        s_off = s_cnt + Uint32(512 * 4)
-        s_toff_hi = s_off + Uint32(512 * 4)
-        s_toff_lo = s_toff_hi + Uint32(512 * 4)
-        s_wsum_r = s_toff_lo + Uint32(512 * 4)
-        s_wsum_th = s_wsum_r + Uint32(16 * 4)
-        s_wsum_tl = s_wsum_th + Uint32(16 * 4)
+        s_cnt = s_wcnt2 + Uint32(4 * max_e * 4)
+        s_off = s_cnt + Uint32(max_e * 4)
+        s_toff_hi = s_off + Uint32(max_e * 4)
+        s_toff_lo = s_toff_hi + Uint32(max_e * 4)
+        s_wsum_r = s_toff_lo + Uint32(max_e * 4)
+        s_wsum_th = s_wsum_r + Uint32(n_wgroups * 4)
+        s_wsum_tl = s_wsum_th + Uint32(n_wgroups * 4)
 
         tidx, _, _ = cute.arch.thread_idx()
         tid = Int32(tidx)
@@ -284,7 +292,7 @@ class Bvt32RouteGroupKernel:
         E = Int32(self.experts)
         tile_m = Int32(1 << self.tile_m_shift)
 
-        for i in cutlass.range_constexpr(8):
+        for i in cutlass.range_constexpr(4 * n_passes):
             idx = tid + Int32(i * 256)
             b3_st_shared_u32(s_wcnt2 + Uint32(idx << Int32(2)), Uint32(0))
         if tid == Int32(0):
@@ -310,18 +318,18 @@ class Bvt32RouteGroupKernel:
             eid = b3_ld_nc_i32(tids_i64 + Int64(r) * Int64(4))
             if eid >= Int32(0) and eid < E:
                 b3_atomic_add_shared_u32(
-                    s_wcnt2 + Uint32(((w_pair * Int32(512) + eid) << Int32(2))), w_inc
+                    s_wcnt2 + Uint32(((w_pair * Int32(max_e) + eid) << Int32(2))), w_inc
                 )
             r = r + Int32(32)
         cute.arch.sync_threads()
 
         # Cross-warp exclusive prefix sum per expert
-        for p in cutlass.range_constexpr(2):
+        for p in cutlass.range_constexpr(n_passes):
             e = Int32(p * 256) + tid
             if e < E:
                 acc = Int32(0)
                 for wp in cutlass.range_constexpr(4):
-                    addr = s_wcnt2 + Uint32(((Int32(wp * 512) + e) << Int32(2)))
+                    addr = s_wcnt2 + Uint32(((Int32(wp * max_e) + e) << Int32(2)))
                     packed = b3_ld_shared_u32(addr)
                     c_lo = Int32(packed & Uint32(0xFFFF))
                     c_hi = Int32(packed >> Uint32(16))
@@ -337,7 +345,7 @@ class Bvt32RouteGroupKernel:
 
         # LPT (Longest-Processing-Time-First): read rates ONCE and bucket rate >= 5 (R300/R400_DUAL2) FIRST!
         rates_i64 = Int64(expert_rates_ptr.toint())
-        for p in cutlass.range_constexpr(2):
+        for p in cutlass.range_constexpr(n_passes):
             e = Int32(p * 256) + tid
             c = b3_ld_shared_i32(s_cnt + Uint32(e << Int32(2))) if e < E else Int32(0)
             t = (
@@ -383,15 +391,15 @@ class Bvt32RouteGroupKernel:
                 )
         cute.arch.sync_threads()
 
-        if tid < Int32(16):
+        if tid < Int32(n_wgroups):
             wr = b3_ld_shared_i32(s_wsum_r + Uint32(tid << Int32(2)))
             wth = b3_ld_shared_i32(s_wsum_th + Uint32(tid << Int32(2)))
             wtl = b3_ld_shared_i32(s_wsum_tl + Uint32(tid << Int32(2)))
-            for sh in cutlass.range_constexpr(4):
+            for sh in cutlass.range_constexpr(n_shfl):
                 off = 1 << sh
-                nr = b3_shfl_up_i32(wr, off, 0x0000FFFF)
-                nth = b3_shfl_up_i32(wth, off, 0x0000FFFF)
-                ntl = b3_shfl_up_i32(wtl, off, 0x0000FFFF)
+                nr = b3_shfl_up_i32(wr, off, shfl_mask)
+                nth = b3_shfl_up_i32(wth, off, shfl_mask)
+                ntl = b3_shfl_up_i32(wtl, off, shfl_mask)
                 if tid >= Int32(off):
                     wr = wr + nr
                     wth = wth + nth
@@ -399,15 +407,15 @@ class Bvt32RouteGroupKernel:
             b3_st_shared_i32(s_wsum_r + Uint32(tid << Int32(2)), wr)
             b3_st_shared_i32(s_wsum_th + Uint32(tid << Int32(2)), wth)
             b3_st_shared_i32(s_wsum_tl + Uint32(tid << Int32(2)), wtl)
-            if tid == Int32(15):
+            if tid == Int32(n_wgroups - 1):
                 b3_st_global_i32(Int64(d_meta_ptr.toint()), wth + wtl)
         cute.arch.sync_threads()
 
-        total_hi = b3_ld_shared_i32(s_wsum_th + Uint32(15 * 4))
+        total_hi = b3_ld_shared_i32(s_wsum_th + Uint32((n_wgroups - 1) * 4))
         teid_i64 = Int64(d_tile_eid_ptr.toint())
         toff_i64 = Int64(d_tile_off_ptr.toint())
         tcnt_i64 = Int64(d_tile_cnt_ptr.toint())
-        for p in cutlass.range_constexpr(2):
+        for p in cutlass.range_constexpr(n_passes):
             e = Int32(p * 256) + tid
             if e < E:
                 wg = e >> Int32(5)
@@ -462,7 +470,7 @@ class Bvt32RouteGroupKernel:
             eid = b3_ld_nc_i32(tids_i64 + Int64(r) * Int64(4))
             if eid >= Int32(0) and eid < E:
                 old = b3_atomic_add_shared_u32(
-                    s_wcnt2 + Uint32(((w_pair * Int32(512) + eid) << Int32(2))), w_inc
+                    s_wcnt2 + Uint32(((w_pair * Int32(max_e) + eid) << Int32(2))), w_inc
                 )
                 rel = (
                     Int32(old >> Uint32(16))

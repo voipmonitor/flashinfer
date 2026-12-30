@@ -2371,10 +2371,10 @@ class Bvt33M16W1Fused8WarpInt8Kernel:
                         v2 = b3_act_gate(v2, self.activation, self.clamp_scale)
                         v3 = b3_act_gate(v3, self.activation, self.clamp_scale)
                     else:
-                        v0 = b3_act_up(v0, self.clamp_scale)
-                        v1 = b3_act_up(v1, self.clamp_scale)
-                        v2 = b3_act_up(v2, self.clamp_scale)
-                        v3 = b3_act_up(v3, self.clamp_scale)
+                        v0 = b3_act_up(v0, self.clamp_scale, self.activation)
+                        v1 = b3_act_up(v1, self.clamp_scale, self.activation)
+                        v2 = b3_act_up(v2, self.clamp_scale, self.activation)
+                        v3 = b3_act_up(v3, self.clamp_scale, self.activation)
                     b3_st_shared_u32(
                         s_a + plane_off + Uint32((r0 * Int32(128) + c) * Int32(2)),
                         b3_pack_f32x2_to_h2(v0, v1),
@@ -3319,10 +3319,10 @@ class Bvt33WsFc1M128SiluInt8Kernel:
                                     v2 = b3_act_gate(v2, self.activation, self.clamp_scale)
                                     v3 = b3_act_gate(v3, self.activation, self.clamp_scale)
                                 else:
-                                    v0 = b3_act_up(v0, self.clamp_scale)
-                                    v1 = b3_act_up(v1, self.clamp_scale)
-                                    v2 = b3_act_up(v2, self.clamp_scale)
-                                    v3 = b3_act_up(v3, self.clamp_scale)
+                                    v0 = b3_act_up(v0, self.clamp_scale, self.activation)
+                                    v1 = b3_act_up(v1, self.clamp_scale, self.activation)
+                                    v2 = b3_act_up(v2, self.clamp_scale, self.activation)
+                                    v3 = b3_act_up(v3, self.clamp_scale, self.activation)
                                 b3_st_shared_u32(
                                     s_a + Uint32((r0 * Int32(128) + c) * Int32(2)),
                                     b3_pack_f32x2_to_h2(v0, v1),

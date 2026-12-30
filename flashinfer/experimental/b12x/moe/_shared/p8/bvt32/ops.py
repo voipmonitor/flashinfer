@@ -23,7 +23,7 @@ from cutlass.cutlass_dsl import Float32, Int32, Int64, T, Uint32, dsl_user_op
 # =============================================================================
 
 BVT3_NUM_RATES = 9  # 0..7 = BVT3_175..BVT3_400_RAW, 8 = BVT32_R400_DUAL2
-BVT3_MAX_EXPERTS = 512
+BVT3_MAX_EXPERTS = 1024
 
 BVT3_KMIX = 0x9E3779B1
 BVT3_KADD = 0x85EBCA6B
