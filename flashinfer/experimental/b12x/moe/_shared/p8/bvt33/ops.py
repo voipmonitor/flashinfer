@@ -329,10 +329,32 @@ def b33_fma_f32(a: Float32, b: Float32, c: Float32, *, loc=None, ip=None) -> Flo
 
 
 @dsl_user_op
+def b33_st_global_f16_satfinite(addr: Int64, val: Float32, *, loc=None, ip=None) -> None:
+    """Clamp FP32 to finite FP16 range [-65504, 65504] before storing FP16 (prevents INF*0=NaN)."""
+    llvm.inline_asm(
+        None,
+        [Int64(addr).ir_value(loc=loc, ip=ip), Float32(val).ir_value(loc=loc, ip=ip)],
+        "{ .reg .f32 c; .reg .b16 h; min.f32 c, $1, 0f477FE000; max.f32 c, c, 0fC77FE000; cvt.rn.f16.f32 h, c; st.global.b16 [$0], h; }",
+        "l,f",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
 def b33_e4m3x8_to_h2x4_unscaled(
     u4_lo: Uint32, u4_hi: Uint32, *, loc=None, ip=None
 ) -> Tuple[Uint32, Uint32, Uint32, Uint32]:
-    """Convert 8 unscaled E4M3 activations (2x u32) -> 4x half2 (4 native F2FP ops, 0 hmul2!)."""
+    """Convert 8 E4M3 activations (2x u32) -> 4x half2 pre-scaled by exact 2^-5 (1/32 = 0x2800).
+
+    Prevents FP16 accumulator overflow in b33_e4m3x2x4_dot_h2x4_f32 for high-range E4M3 codebooks
+    (e.g. HYB-E4M3 |w|<=64 or worst-case |w|<=448: 4 * (448/32) * 448 = 25,088 < 65,504 FP16 max),
+    while keeping even the smallest E4M3 subnormal (2^-9 * 2^-5 = 2^-14) in exact FP16 normal range.
+    Callers compensate by multiplying the FP32 loop accumulator by 32.0 once outside the K-loop.
+    """
     res = llvm.inline_asm(
         llvm.StructType.get_literal([T.i32(), T.i32(), T.i32(), T.i32()]),
         [
@@ -342,12 +364,18 @@ def b33_e4m3x8_to_h2x4_unscaled(
         """
         {
             .reg .b16 a0, a1, a2, a3;
+            .reg .b32 h0, h1, h2, h3, sc;
             mov.b32 {a0, a1}, $4;
             mov.b32 {a2, a3}, $5;
-            cvt.rn.f16x2.e4m3x2 $0, a0;
-            cvt.rn.f16x2.e4m3x2 $1, a1;
-            cvt.rn.f16x2.e4m3x2 $2, a2;
-            cvt.rn.f16x2.e4m3x2 $3, a3;
+            mov.b32 sc, 0x28002800;
+            cvt.rn.f16x2.e4m3x2 h0, a0;
+            cvt.rn.f16x2.e4m3x2 h1, a1;
+            cvt.rn.f16x2.e4m3x2 h2, a2;
+            cvt.rn.f16x2.e4m3x2 h3, a3;
+            mul.rn.f16x2 $0, h0, sc;
+            mul.rn.f16x2 $1, h1, sc;
+            mul.rn.f16x2 $2, h2, sc;
+            mul.rn.f16x2 $3, h3, sc;
         }
         """,
         "=r,=r,=r,=r,r,r",
@@ -1346,6 +1374,7 @@ __all__ = [
     "b3_swiglu_uncapped",
     "b33_e4m3x2x4_dot_h2x4_f32",
     "b33_e4m3x8_to_h2x4_unscaled",
+    "b33_st_global_f16_satfinite",
     "b33_fma_f32",
     "b33_ld_na_evict_u16",
     "b33_ld_na_evict_u32",
