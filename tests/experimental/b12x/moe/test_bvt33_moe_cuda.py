@@ -8,11 +8,22 @@ import pathlib
 import pytest
 import torch
 
-from b12x.moe._shared.p8.bvt33.ops import P8K_RATE_SB_BYTES
+from b12x.moe._shared.p8.bvt33.ops import (
+    N32K64_DEFAULT_SBITS_PACKED,
+    N32K64_RATE_KSTEP,
+    N32K64_RATE_SB_BYTES,
+    P8K_RATE_SB_BYTES,
+    n32k64_win_bits,
+)
 from b12x.moe._shared.p8.bvt33.lut import (
+    CANONICAL_HYB_INT8_8K_D2_RMS,
+    CANONICAL_HYB_INT8_8K_D2_SHA256,
     CODEC_CONTRACT_PAIR_E4M3_V1,
+    CODEC_CONTRACT_PAIR_INT8_V1,
     PAIR8K_RESERVED_RATE_IDS,
+    build_canonical_hyb_int8_8k_d2_u16,
     build_canonical_pair8k_u16,
+    codebook_lut_int8_rms,
     codebook_lut_sha256,
     validate_codebook_lut_u16,
 )
@@ -1518,3 +1529,879 @@ def test_bvt33_golden_python_reference_cuda():
                 out.cpu().float().flatten(), ref.flatten(), dim=0
             ).item()
             assert cos > 0.995, f"{name} reg={reg} golden mismatch: cos={cos:.6f}"
+
+
+def _make_synthetic_bvt33_hyb_int8_runtime(
+    *,
+    experts: int = 12,
+    hidden: int = 512,
+    inter: int = 256,
+    topk: int = 4,
+    device: torch.device,
+    gated: bool = True,
+    activation: str = "silu",
+    swiglu_limit: float = 10.0,
+    lut_tensor: torch.Tensor | None = None,
+    rates_list: list[int] | None = None,
+    regime1_max_m: int = 128,
+    use_pdl: bool = False,
+    inhomogeneous_scales: bool = True,
+    seed: int = 5150,
+) -> tuple[Bvt33Pair8kNativeTPMoE, dict[str, str]]:
+    """Build a compact mixed-rate HYB-INT8 (hyb_n32k64, hash_msb_d2) runtime covering all 6 rates."""
+    torch.manual_seed(seed)
+    w1_rows = (2 * inter) if gated else inter
+    n_k64_w1 = (hidden + 63) // 64
+    n_n32_w1 = (w1_rows + 31) // 32
+    n_k64_w2 = (inter + 63) // 64
+    n_n32_w2 = (hidden + 31) // 32
+
+    rates = (
+        list(rates_list)
+        if rates_list is not None
+        else [BVT33_RATES[e % len(BVT33_RATES)] for e in range(experts)]
+    )
+    w1_chunks, w2_chunks = [], []
+    w1_offs, w2_offs = [], []
+    c1, c2 = 0, 0
+    for r in rates:
+        sb = N32K64_RATE_SB_BYTES[r]
+        nb1 = n_n32_w1 * n_k64_w1 * sb
+        nb2 = n_n32_w2 * n_k64_w2 * sb
+        w1_offs.append(c1)
+        w2_offs.append(c2)
+        w1_chunks.append(torch.randint(0, 256, (nb1,), dtype=torch.uint8))
+        w2_chunks.append(torch.randint(0, 256, (nb2,), dtype=torch.uint8))
+        c1 += nb1
+        c2 += nb2
+
+    if inhomogeneous_scales:
+        # Realistic unit-RMS FP16 row scales spanning 0.2x..4.0x across rows and experts.
+        w1_scales = (
+            torch.exp(torch.linspace(-1.6, 1.4, w1_rows)).unsqueeze(0)
+            * torch.linspace(0.5, 1.5, experts).unsqueeze(1)
+            * 0.08
+        ).to(torch.float16)
+        w2_scales = (
+            torch.exp(torch.linspace(-1.2, 1.2, hidden)).unsqueeze(0)
+            * torch.linspace(0.6, 1.4, experts).unsqueeze(1)
+            * 0.08
+        ).to(torch.float16)
+    else:
+        w1_scales = torch.full((experts, w1_rows), 0.08, dtype=torch.float16)
+        w2_scales = torch.full((experts, hidden), 0.08, dtype=torch.float16)
+
+    tensors: dict[str, torch.Tensor] = {
+        "w1_codes": torch.cat(w1_chunks),
+        "w1_expert_offsets": torch.tensor(w1_offs, dtype=torch.int64),
+        "w1_expert_rates": torch.tensor(rates, dtype=torch.uint8),
+        "w1_row_scales": w1_scales,
+        "w2_codes": torch.cat(w2_chunks),
+        "w2_expert_offsets": torch.tensor(w2_offs, dtype=torch.int64),
+        "w2_expert_rates": torch.tensor(rates, dtype=torch.uint8),
+        "w2_row_scales": w2_scales,
+    }
+    if lut_tensor is not None:
+        tensors["codebook_lut_u16"] = lut_tensor
+    meta = {
+        "codec_contract": CODEC_CONTRACT_PAIR_INT8_V1,
+        "alphabet": "int8",
+        "codec_token": "HYB-INT8",
+        "row_scale_domain": "unit_rms_fp16",
+        "tile_layout": "hyb_n32k64",
+        "sign_xor_mode": "hash_msb_d2",
+        "rate_ids": "0,1,3,5,6,7",
+        "rate_k_step": "3,4,5,6,7,8",
+        "rate_s_bits": "11,11,11,10,9,8",
+        "gated": "1" if gated else "0",
+        "activation": activation,
+        "apply_h128_in": "1",
+        "apply_h128_mid": "1",
+        "num_experts": str(experts),
+        "hidden_size": str(hidden),
+        "local_intermediate_size": str(inter),
+        "tp_size": "2",
+        "rank": "0",
+        "layer": "0",
+    }
+    rt = Bvt33Pair8kNativeTPMoE(
+        tensors,
+        meta,
+        layer=0,
+        tp_rank=0,
+        world_size=2,
+        device=device,
+        topk=topk,
+        hidden=hidden,
+        intermediate=inter,
+        gated=gated,
+        activation=activation,
+        swiglu_limit=swiglu_limit,
+        use_pdl=use_pdl,
+        regime1_max_m=regime1_max_m,
+    )
+    return rt, meta
+
+
+def _swar_s8_unpack_2pairs_py(
+    w0: int, w1: int, lut_row_u16, win_mask: int, lut_entries: int
+) -> tuple[int, int, int, int]:
+    """Bit-exact Python mirror of b33_hyb_d2_unpack_2pairs_s8 (carry-free 0-safe 2-op SWAR)."""
+    lb = int(lut_entries).bit_length() - 1
+    srb = 29 - lb
+    bm = (int(lut_entries) - 1) << 1
+
+    h0 = (((w0 & win_mask) * 0x61C86A4D) + 0x85EBCA6B) & 0xFFFFFFFF
+    h1 = (((w1 & win_mask) * 0x61C86A4D) + 0x85EBCA6B) & 0xFFFFFFFF
+    q0 = int(lut_row_u16[((h0 >> srb) & bm) >> 1])
+    q1 = int(lut_row_u16[((h1 >> srb) & bm) >> 1])
+
+    t0 = (((h0 >> 30) * 0x0081) + ((h1 >> 30) * 0x00810000)) & 0x01010101
+    t0 = (0x80808080 - t0) & 0xFFFFFFFF
+    p0 = (q0 | (q1 << 16)) & 0xFFFFFFFF
+    out = (((p0 + t0) & 0xFFFFFFFF) ^ t0) & 0xFFFFFFFF
+    vals = []
+    for sh in (0, 8, 16, 24):
+        b = (out >> sh) & 0xFF
+        vals.append(b - 256 if b >= 128 else b)
+    return vals[0], vals[1], vals[2], vals[3]
+
+
+def _decode_bvt33_hyb_int8_n32k64_matrix_py(
+    codes_u8,
+    offset: int,
+    rate: int,
+    row_scales_f16,
+    lut_2d_u16,
+    *,
+    rows: int,
+    cols: int,
+    lut_rms: float,
+    rate_s_bits_packed: int = N32K64_DEFAULT_SBITS_PACKED,
+):
+    """Independent pure-Python/NumPy golden decoder for HYB-INT8 hyb_n32k64 expert weights.
+
+    Returns both raw int8 matrix [rows, cols] and dequantized unit-RMS-scaled float32 matrix
+    `(w_s8 / lut_rms) * row_scales[:, None]` in K32_PERM column order.
+    """
+    import numpy as np
+
+    sb_bytes = N32K64_RATE_SB_BYTES[rate]
+    k_step = N32K64_RATE_KSTEP[rate]
+    win_bits = n32k64_win_bits(rate, rate_s_bits_packed)
+    win_mask = (1 << win_bits) - 1
+    bb_hi = 16 if (k_step & 1) != 0 else 0
+    num_luts, lut_entries = lut_2d_u16.shape
+    lut_row = lut_2d_u16[0 if num_luts == 1 else rate]
+
+    raw_bytes = codes_u8.detach().cpu().numpy().tobytes()
+    scales = row_scales_f16.detach().cpu().numpy().astype(np.float32)
+
+    def _u32(pos: int) -> int:
+        return int(np.frombuffer(raw_bytes[pos : pos + 4], dtype=np.uint32)[0])
+
+    def _prmt(a: int, b: int, sel: int) -> int:
+        src = [
+            (a >> 0) & 0xFF,
+            (a >> 8) & 0xFF,
+            (a >> 16) & 0xFF,
+            (a >> 24) & 0xFF,
+            (b >> 0) & 0xFF,
+            (b >> 8) & 0xFF,
+            (b >> 16) & 0xFF,
+            (b >> 24) & 0xFF,
+        ]
+        res = 0
+        for i in range(4):
+            res |= src[(sel >> (4 * i)) & 0x7] << (8 * i)
+        return res
+
+    def _extract_win(sl: tuple[int, ...], p_idx: int, base_bit: int) -> int:
+        bpos = base_bit + p_idx * k_step
+        wi = bpos >> 5
+        sh = bpos & 31
+        if sh == 0:
+            return sl[wi]
+        if sh + win_bits <= 32:
+            return sl[wi] >> sh
+        return ((sl[wi] >> sh) | ((sl[wi + 1] << (32 - sh)) & 0xFFFFFFFF)) & 0xFFFFFFFF
+
+    n_n32 = (rows + 31) // 32
+    n_k64 = (cols + 63) // 64
+    n_k32 = cols // 32
+    w_s8 = np.zeros((rows, cols), dtype=np.int32)
+
+    for n32 in range(n_n32):
+        for k64 in range(n_k64):
+            sbp = offset + (n32 * n_k64 + k64) * sb_bytes
+            # First pass over all 32 lanes to gather ab0 for shfl.sync.idx.b32 halo grab
+            lane_words = []
+            ab0_arr = [0] * 32
+            for lane in range(32):
+                if rate == 0:
+                    w = (
+                        _u32(sbp + lane * 8),
+                        _u32(sbp + lane * 8 + 4),
+                        _u32(sbp + 256 + lane * 4),
+                    )
+                    ab0_arr[lane] = _prmt(w[0], w[1], 0x7610)
+                elif rate == 1:
+                    w = tuple(_u32(sbp + lane * 16 + j * 4) for j in range(4))
+                    ab0_arr[lane] = _prmt(w[0], w[2], 0x5410)
+                elif rate == 3:
+                    w = tuple(_u32(sbp + lane * 16 + j * 4) for j in range(4)) + (
+                        _u32(sbp + 512 + lane * 4),
+                    )
+                    ab0_arr[lane] = _prmt(w[0], w[2], 0x7610)
+                elif rate == 5:
+                    w = tuple(_u32(sbp + lane * 16 + j * 4) for j in range(4)) + (
+                        _u32(sbp + 512 + lane * 8),
+                        _u32(sbp + 512 + lane * 8 + 4),
+                    )
+                    ab0_arr[lane] = _prmt(w[0], w[3], 0x5410)
+                elif rate == 6:
+                    w = tuple(_u32(sbp + lane * 16 + j * 4) for j in range(4)) + (
+                        _u32(sbp + 512 + lane * 8),
+                        _u32(sbp + 512 + lane * 8 + 4),
+                        _u32(sbp + 768 + lane * 4),
+                    )
+                    ab0_arr[lane] = _prmt(w[0], w[3], 0x7610)
+                else:
+                    w = tuple(_u32(sbp + lane * 16 + j * 4) for j in range(4)) + tuple(
+                        _u32(sbp + 512 + lane * 16 + j * 4) for j in range(4)
+                    )
+                    ab0_arr[lane] = _prmt(w[0], w[4], 0x5410)
+                lane_words.append(w)
+
+            for lane in range(32):
+                r_in_8 = lane >> 2
+                t_in_4 = lane & 3
+                src_lane = (lane & 0x1C) | ((lane + 1) & 3)
+                halo_ab = ab0_arr[src_lane]
+                w = lane_words[lane]
+                if rate == 0:
+                    sl_a = (w[0], _prmt(w[1], halo_ab, 0x5410))
+                    sl_b = (w[1], w[2], halo_ab >> 16)
+                elif rate == 1:
+                    sl_a = (w[0], w[1], halo_ab & 0xFFFF)
+                    sl_b = (w[2], w[3], halo_ab >> 16)
+                elif rate == 3:
+                    sl_a = (w[0], w[1], _prmt(w[2], halo_ab, 0x5410))
+                    sl_b = (w[2], w[3], w[4], halo_ab >> 16)
+                elif rate == 5:
+                    sl_a = (w[0], w[1], w[2], halo_ab & 0xFFFF)
+                    sl_b = (w[3], w[4], w[5], halo_ab >> 16)
+                elif rate == 6:
+                    sl_a = (w[0], w[1], w[2], _prmt(w[3], halo_ab, 0x5410))
+                    sl_b = (w[3], w[4], w[5], w[6], halo_ab >> 16)
+                else:
+                    sl_a = (w[0], w[1], w[2], w[3], halo_ab & 0xFFFF)
+                    sl_b = (w[4], w[5], w[6], w[7], halo_ab >> 16)
+
+                for half_k, (sl, bbit) in enumerate(((sl_a, 0), (sl_b, bb_hi))):
+                    k32 = k64 * 2 + half_k
+                    if k32 >= n_k32:
+                        continue
+                    xb_lo = k32 * 32 + t_in_4 * 4
+                    xb_hi = xb_lo + 16
+                    for ni in range(4):
+                        row_idx = n32 * 32 + ni * 8 + r_in_8
+                        if row_idx >= rows:
+                            continue
+                        p0_idx = ni * 4
+                        v0, v1, v2, v3 = _swar_s8_unpack_2pairs_py(
+                            _extract_win(sl, p0_idx + 0, bbit),
+                            _extract_win(sl, p0_idx + 1, bbit),
+                            lut_row,
+                            win_mask,
+                            lut_entries,
+                        )
+                        v4, v5, v6, v7 = _swar_s8_unpack_2pairs_py(
+                            _extract_win(sl, p0_idx + 2, bbit),
+                            _extract_win(sl, p0_idx + 3, bbit),
+                            lut_row,
+                            win_mask,
+                            lut_entries,
+                        )
+                        w_s8[row_idx, xb_lo : xb_lo + 4] = (v0, v1, v2, v3)
+                        w_s8[row_idx, xb_hi : xb_hi + 4] = (v4, v5, v6, v7)
+
+    w_f32 = (w_s8.astype(np.float32) / float(lut_rms)) * scales[:, None]
+    return w_s8, w_f32
+
+
+def _golden_bvt33_hyb_int8_forward_py(
+    rt: Bvt33Pair8kNativeTPMoE, x_bf16, topk_weights, topk_ids
+):
+    """Independent Python/NumPy golden forward reference for HYB-INT8 Bvt33Pair8kNativeTPMoE."""
+    import numpy as np
+
+    h128 = _h128_matrix_f32()
+    x = x_bf16.detach().cpu().float().numpy()
+    if rt.apply_h128_in:
+        x = (x.reshape(x.shape[0], -1, 128) @ h128).reshape(x.shape)
+    x = _k32_perm_128(x.reshape(x.shape[0], -1, 128)).reshape(x.shape)
+
+    # Dynamic symmetric per-token int8 quantization matching Bvt33PrepAInt8Kernel
+    amax_x = np.maximum(np.max(np.abs(x), axis=-1, keepdims=True), 1e-8)
+    xq_s8 = np.clip(np.rint(x * (127.0 / amax_x)), -127, 127).astype(np.int32)
+    act_scale_a = (amax_x[:, 0] / (127.0 * float(rt.lut_rms))).astype(np.float32)
+
+    lut_2d = (
+        rt.pair8k_lut_u8.detach()
+        .cpu()
+        .numpy()
+        .view(np.uint16)
+        .reshape(rt.num_luts, rt.lut_entries)
+    )
+    w1_rates = rt.w1_expert_rates.detach().cpu().numpy()
+    w2_rates = rt.w2_expert_rates.detach().cpu().numpy()
+    w1_offs = rt.w1_expert_offsets.detach().cpu().numpy()
+    w2_offs = rt.w2_expert_offsets.detach().cpu().numpy()
+    w1_scales = rt.w1_row_scales.detach().cpu().numpy().astype(np.float32)
+    w2_scales = rt.w2_row_scales.detach().cpu().numpy().astype(np.float32)
+
+    ids = topk_ids.detach().cpu().numpy()
+    wts = topk_weights.detach().cpu().float().numpy()
+    active_e = sorted({int(e) for e in ids.ravel() if 0 <= int(e) < rt.experts})
+    w1_rows = (2 * rt.intermediate) if rt.gated else rt.intermediate
+    w1_s8 = {
+        e: _decode_bvt33_hyb_int8_n32k64_matrix_py(
+            rt.w1_codes,
+            int(w1_offs[e]),
+            int(w1_rates[e]),
+            rt.w1_row_scales[e],
+            lut_2d,
+            rows=w1_rows,
+            cols=rt.hidden,
+            lut_rms=rt.lut_rms,
+            rate_s_bits_packed=rt.rate_s_bits_packed,
+        )[0]
+        for e in active_e
+    }
+    w2_s8 = {
+        e: _decode_bvt33_hyb_int8_n32k64_matrix_py(
+            rt.w2_codes,
+            int(w2_offs[e]),
+            int(w2_rates[e]),
+            rt.w2_row_scales[e],
+            lut_2d,
+            rows=rt.hidden,
+            cols=rt.intermediate,
+            lut_rms=rt.lut_rms,
+            rate_s_bits_packed=rt.rate_s_bits_packed,
+        )[0]
+        for e in active_e
+    }
+
+    M = x.shape[0]
+    out = np.zeros((M, rt.hidden), dtype=np.float32)
+    lim = float(rt.clamp_scale)
+    for m in range(M):
+        for k in range(rt.topk):
+            e = int(ids[m, k])
+            if e < 0 or e >= rt.experts:
+                continue
+            acc_w1 = (w1_s8[e] @ xq_s8[m]).astype(np.float32)
+            gu = acc_w1 * act_scale_a[m] * w1_scales[e]
+            if rt.gated:
+                g = gu[: rt.intermediate]
+                u = gu[rt.intermediate :]
+                if lim > 0.0:
+                    gc = np.minimum(g, lim)
+                    uc = np.clip(u, -lim, lim)
+                else:
+                    gc = g
+                    uc = u
+                if rt.activation == "silu":
+                    act = (gc / (1.0 + np.exp(-gc))) * uc
+                else:
+                    r = np.maximum(gc, 0.0)
+                    act = (r * r) * uc
+            else:
+                if rt.activation == "clamped_relu2" and lim > 0.0:
+                    v = lim * np.tanh(gu / lim)
+                    r = np.maximum(v, 0.0)
+                    act = r * r
+                elif rt.activation == "silu":
+                    act = gu / (1.0 + np.exp(-gu))
+                else:
+                    r = np.maximum(gu, 0.0)
+                    act = r * r
+            if rt.apply_h128_mid:
+                act = (act.reshape(-1, 128) @ h128).reshape(-1)
+            act = _k32_perm_128(act.reshape(-1, 128)).reshape(-1)
+            amax_a = max(float(np.max(np.abs(act))), 1e-8)
+            aq_s8 = np.clip(np.rint(act * (127.0 / amax_a)), -127, 127).astype(np.int32)
+            act_sc_i = np.float32(amax_a / (127.0 * float(rt.lut_rms)))
+            acc_w2 = (w2_s8[e] @ aq_s8).astype(np.float32)
+            y = acc_w2 * act_sc_i * w2_scales[e]
+            out[m] += float(wts[m, k]) * y
+    return torch.from_numpy(out)
+
+
+def test_bvt33_hyb_int8_lut_contracts_scratch_and_swar_cpu(monkeypatch):
+    """Pure-CPU verification of HYB-INT8 canonical LUT, SWAR s8 decode, contracts, scratch non-aliasing, and decode geometry."""
+    import json
+    import numpy as np
+    import b12x.moe._shared.p8.bvt33.runtime as bvt33_rt_mod
+    from b12x.decode._tile_ar import validate_decode_geometry
+
+    # 1. Canonical HYB-INT8 LUT SHA-256 and RMS match bvt5_codec.py bit-for-bit.
+    lut_i8 = build_canonical_hyb_int8_8k_d2_u16()
+    assert lut_i8.shape == (4096,) and lut_i8.dtype == np.uint16 and lut_i8.nbytes == 8192
+    sha_i8 = codebook_lut_sha256(lut_i8, alphabet="int8")
+    assert sha_i8 == CANONICAL_HYB_INT8_8K_D2_SHA256
+    rms_i8 = codebook_lut_int8_rms(lut_i8)
+    assert abs(rms_i8 - CANONICAL_HYB_INT8_8K_D2_RMS) < 1e-6
+
+    # 2. Fail-closed int8 LUT validation: allows 0x7F (+127) and 0x00 (0), rejects bit 7 set (0x80..0xFF).
+    ok_lut = lut_i8.copy()
+    ok_lut[0] = np.uint16(0x7F00)
+    ok_lut[1] = np.uint16(0x007F)
+    ok_lut[2] = np.uint16(0x7F7F)
+    validate_codebook_lut_u16(ok_lut, alphabet="int8")
+    # Same 0x7F byte MUST still be rejected under alphabet="e4m3"!
+    with pytest.raises(ValueError, match="NaN/Inf"):
+        validate_codebook_lut_u16(ok_lut, alphabet="e4m3")
+    for bad_word in (0x0080, 0x8000, 0x00FF, 0xFF00, 0x807F):
+        bad = lut_i8.copy()
+        bad[5] = np.uint16(bad_word)
+        with pytest.raises(ValueError, match="bit 7"):
+            validate_codebook_lut_u16(bad, alphabet="int8")
+
+    # 3. Exhaustive bit-exact verification of 2-op carry-free 0-safe SWAR s8 negation:
+    #    t0 = 0x80808080 - sign_bits; out = (p0 + t0) ^ t0 across all 128 magnitudes x 2 signs & 4 lanes.
+    rng = np.random.default_rng(12345)
+    for mag in range(128):
+        for s_lo in (0, 1):
+            for s_hi in (0, 1):
+                q0 = mag | (((127 - mag) & 0x7F) << 8)
+                q1 = ((mag * 3) & 0x7F) | (0 << 8)  # includes explicit 0-magnitude test
+                s_bits = (s_lo << 0) | (s_hi << 8) | (s_lo << 16) | (s_hi << 24)
+                t0 = (0x80808080 - s_bits) & 0xFFFFFFFF
+                p0 = q0 | (q1 << 16)
+                out = (((p0 + t0) & 0xFFFFFFFF) ^ t0) & 0xFFFFFFFF
+                mags = (mag, (127 - mag) & 0x7F, (mag * 3) & 0x7F, 0)
+                signs = (s_lo, s_hi, s_lo, s_hi)
+                for lane_b in range(4):
+                    raw_b = (out >> (8 * lane_b)) & 0xFF
+                    signed_b = raw_b - 256 if raw_b >= 128 else raw_b
+                    expected_b = -mags[lane_b] if signs[lane_b] else mags[lane_b]
+                    assert signed_b == expected_b
+    # Also verify random packed 4-byte tuples with arbitrary sign combinations
+    for _ in range(500):
+        mags = [int(x) for x in rng.integers(0, 128, size=4)]
+        signs = [int(x) for x in rng.integers(0, 2, size=4)]
+        p0 = mags[0] | (mags[1] << 8) | (mags[2] << 16) | (mags[3] << 24)
+        s_bits = signs[0] | (signs[1] << 8) | (signs[2] << 16) | (signs[3] << 24)
+        t0 = (0x80808080 - s_bits) & 0xFFFFFFFF
+        out = (((p0 + t0) & 0xFFFFFFFF) ^ t0) & 0xFFFFFFFF
+        for lane_b in range(4):
+            raw_b = (out >> (8 * lane_b)) & 0xFF
+            signed_b = raw_b - 256 if raw_b >= 128 else raw_b
+            assert signed_b == (-mags[lane_b] if signs[lane_b] else mags[lane_b])
+
+    # 4. Stage-0 sidecar metadata & explicit bvt_pair_int8_v1 contracts + fail-closed guards.
+    cpu = torch.device("cpu")
+    rt_i8, meta_i8 = _make_synthetic_bvt33_hyb_int8_runtime(
+        experts=6, hidden=512, inter=256, topk=2, device=cpu, regime1_max_m=256
+    )
+    assert rt_i8.alphabet == "int8"
+    assert rt_i8.codec_contract == CODEC_CONTRACT_PAIR_INT8_V1
+    assert rt_i8.tile_layout == "hyb_n32k64"
+    assert rt_i8.sign_xor_mode == "hash_msb_d2"
+    assert rt_i8.codebook == "bvt33-hyb-int8"
+    assert rt_i8.codebook_lut_sha256 == CANONICAL_HYB_INT8_8K_D2_SHA256
+    assert abs(rt_i8.lut_rms - CANONICAL_HYB_INT8_8K_D2_RMS) < 1e-6
+
+    # Stage-0 sidecar style (no codec_contract key, CSV rate strings, lut JSON with n_entries + raw_u16_sha256 + rms)
+    stage0_meta = {
+        "alphabet": "int8",
+        "codec_token": "HYB-INT8",
+        "row_scale_domain": "unit_rms_fp16",
+        "tile_layout": "hyb_n32k64",
+        "sign_xor_mode": "hash_msb_d2",
+        "rate_ids": "0,1,3,5,6,7",
+        "rate_k_step": "3,4,5,6,7,8",
+        "rate_s_bits": "11,11,11,10,9,8",
+        "lut_plane1_rms": f"{CANONICAL_HYB_INT8_8K_D2_RMS:.8f}",
+        "lut_plane1_sha256": CANONICAL_HYB_INT8_8K_D2_SHA256,
+        "lut": json.dumps(
+            {
+                "name": "P1_INT8_8K_D2",
+                "alphabet": "int8",
+                "n_entries": 4096,
+                "rms": CANONICAL_HYB_INT8_8K_D2_RMS,
+                "raw_u16_sha256": CANONICAL_HYB_INT8_8K_D2_SHA256,
+            }
+        ),
+        "num_experts": "6",
+    }
+    base_t = {
+        "w1_codes": rt_i8.w1_codes,
+        "w1_expert_offsets": rt_i8.w1_expert_offsets,
+        "w1_expert_rates": rt_i8.w1_expert_rates,
+        "w1_row_scales": rt_i8.w1_row_scales,
+        "w2_codes": rt_i8.w2_codes,
+        "w2_expert_offsets": rt_i8.w2_expert_offsets,
+        "w2_expert_rates": rt_i8.w2_expert_rates,
+        "w2_row_scales": rt_i8.w2_row_scales,
+    }
+    rt_s0 = Bvt33Pair8kNativeTPMoE(
+        base_t,
+        stage0_meta,
+        layer=0,
+        tp_rank=0,
+        world_size=2,
+        device=cpu,
+        topk=2,
+        hidden=512,
+        intermediate=256,
+    )
+    assert rt_s0.codec_contract == CODEC_CONTRACT_PAIR_INT8_V1
+    assert rt_s0.alphabet == "int8"
+
+    # Fail-closed validation checks
+    for bad_meta, match in (
+        ({**meta_i8, "alphabet": "e4m3"}, "requires alphabet='int8'"),
+        ({**meta_i8, "tile_layout": "n16k128"}, "requires tile_layout='hyb_n32k64'"),
+        ({**meta_i8, "sign_xor_mode": "pair_msb"}, "requires sign_xor_mode='hash_msb_d2'"),
+        ({**meta_i8, "row_scale_domain": "predivided_lut_rms"}, "unit_rms_fp16"),
+        ({**meta_i8, "lut_plane1_sha256": "0" * 64}, "SHA-256 mismatch"),
+    ):
+        with pytest.raises(ValueError, match=match):
+            Bvt33Pair8kNativeTPMoE(
+                base_t,
+                bad_meta,
+                layer=0,
+                tp_rank=0,
+                world_size=2,
+                device=cpu,
+                topk=2,
+                hidden=512,
+                intermediate=256,
+            )
+
+    # Prepared bundle stamps trellis_alphabet="int8" and distinct contract computation digest.
+    bundle_i8 = prepare_trellismx_bvt32_experts(
+        rt_i8, {"tp_size": "2", "rank": "0", "layer": "0"}, top_k=2
+    )
+    att_i8 = trellismx_p8_attachment(bundle_i8)
+    assert att_i8 is not None and att_i8.runtime is rt_i8
+    assert att_i8.contract.alphabet == "int8"
+    assert att_i8.contract.codec_contract == CODEC_CONTRACT_PAIR_INT8_V1
+    assert bundle_i8._impl.representation.value.trellis_alphabet == "int8"
+    comp_i8 = att_i8.contract.computation()
+    assert comp_i8["alphabet"] == "int8"
+    assert comp_i8["codec_contract"] == CODEC_CONTRACT_PAIR_INT8_V1
+    assert abs(float(comp_i8["lut_rms"]) - CANONICAL_HYB_INT8_8K_D2_RMS) < 1e-6
+
+    rt_i8_rms2 = Bvt33Pair8kNativeTPMoE(
+        base_t,
+        {**meta_i8, "lut_plane1_rms": "32.0"},
+        layer=0,
+        tp_rank=0,
+        world_size=2,
+        device=cpu,
+        topk=2,
+        hidden=512,
+        intermediate=256,
+    )
+    comp_i8_rms2 = trellismx_p8_attachment(
+        prepare_trellismx_bvt32_experts(
+            rt_i8_rms2, {"tp_size": "2", "rank": "0", "layer": "0"}, top_k=2
+        )
+    ).contract.computation()
+    assert comp_i8 != comp_i8_rms2
+
+    # 5. Scratch layout non-aliasing for alphabet="int8" across small/mid/prefill token counts.
+    for tok_m in (1, 16, 256, 2048):
+        offs_i8, total_i8 = _bvt33_scratch_layout(
+            16, 5120, 1152, 8, tok_m, regime1_max_m=1024, alphabet="int8"
+        )
+        assert total_i8 > 0
+        # Pairwise non-aliasing check for all simultaneously live buffers + d_inter_fp16
+        disjoint_keys = [
+            "packed_a",
+            "scale_flat",
+            "act_scale_a",
+            "d_pre_a_fp16",
+            "d_chunk_amax",
+            "d_inter_fp16",
+            "d_inter_a",
+            "d_inter_sf",
+            "act_scale_inter",
+            "route_output",
+            "d_sorted_tok",
+            "d_sorted_route",
+            "d_tile_eid",
+            "d_tile_off",
+            "d_tile_cnt",
+            "d_meta",
+            "d_w1_splitk",
+        ]
+        for i, ka in enumerate(disjoint_keys):
+            oa, na = offs_i8[ka]
+            assert oa >= 0 and oa + na <= total_i8
+            for kb in disjoint_keys[i + 1 :]:
+                ob, nb = offs_i8[kb]
+                assert (oa + na <= ob) or (ob + nb <= oa), (
+                    f"HYB-INT8 scratch overlap at M={tok_m}: {ka}=[{oa},{oa+na}) vs {kb}=[{ob},{ob+nb})"
+                )
+        # Also verify d_inter_fp16 never aliases d_accum_f32!
+        o_if, n_if = offs_i8["d_inter_fp16"]
+        o_acc, n_acc = offs_i8["d_accum_f32"]
+        assert (o_if + n_if <= o_acc) or (o_acc + n_acc <= o_if)
+
+    # Verify e4m3 layout remains unchanged (no d_inter_fp16, d_act_raw aliases d_inter_a)
+    offs_e4, _ = _bvt33_scratch_layout(
+        16, 512, 256, 4, 32, regime1_max_m=1024, alphabet="e4m3"
+    )
+    assert "d_inter_fp16" not in offs_e4
+    assert offs_e4["d_act_raw"][0] == offs_e4["d_inter_a"][0]
+
+    # 6. scratch_views() returns bvt5_int8_h128 + validate_decode_geometry accepts bvt5_int8_h128.
+    scratch_i8 = torch.empty(
+        bvt33_capacity_scratch_nbytes(rt_i8.program_spec, 16), dtype=torch.uint8
+    )
+    views_i8 = rt_i8.scratch_views(8, scratch_i8)
+    assert views_i8["p8_input_mode"] == "bvt5_int8_h128"
+    assert views_i8["supports_prepacked_input"] is True
+    assert views_i8["fp16_route_output"] is True
+    assert views_i8["packed_a"].dtype == torch.float16
+    assert views_i8["packed_a"].shape == (8, 512)
+    assert views_i8["scale_flat"].dtype == torch.float32
+    assert views_i8["scale_flat"].shape == (8, 1)
+    assert views_i8["route_output"].dtype == torch.float16
+    assert views_i8["route_output"].shape == (8, 2, 512)
+
+    validate_decode_geometry(
+        backend="trellismx_p8",
+        world_size=2,
+        hidden_size=5120,
+        inter_local=1152,
+        experts=384,
+        top_k=8,
+        group_width=4096,
+        local_groups=2,
+        rank_dim=1024,
+        shared_inter=1152,
+        max_tokens=16,
+        p8_input_mode="bvt5_int8_h128",
+        rp2_stride=0,
+    )
+
+    # 7. compile_bvt33_programs forwards alphabet="int8" and lut_rms cleanly.
+    seen_i8: list[tuple[str, float, bool, int]] = []
+    monkeypatch.setattr(
+        bvt33_rt_mod,
+        "_compile_bvt33_bundle",
+        lambda *args, **kwargs: (
+            seen_i8.append(
+                (
+                    str(kwargs["alphabet"]),
+                    float(kwargs["lut_rms"]),
+                    bool(kwargs["need_prefill"]),
+                    int(kwargs["ordinal"]),
+                )
+            ),
+            object(),
+        )[1],
+    )
+    compile_bvt33_programs(rt_i8.program_spec, 16, ordinal=1)
+    compile_bvt33_programs(rt_i8.program_spec, 300, ordinal=2)
+    assert seen_i8 == [
+        ("int8", rt_i8.lut_rms, False, 1),
+        ("int8", rt_i8.lut_rms, True, 2),
+    ]
+
+    # 8. Pure-CPU golden HYB-INT8 hyb_n32k64 forward smoke across all 6 rates {0,1,3,5,6,7}
+    x_cpu = torch.randn((3, 512), dtype=torch.bfloat16) * 0.5
+    ids_cpu = torch.tensor([[0, 1], [2, 3], [4, 5]], dtype=torch.int32)
+    wts_cpu = torch.tensor([[0.6, 0.4], [0.5, 0.5], [0.7, 0.3]], dtype=torch.float32)
+    ref_cpu = _golden_bvt33_hyb_int8_forward_py(rt_i8, x_cpu, wts_cpu, ids_cpu)
+    assert ref_cpu.shape == (3, 512) and torch.isfinite(ref_cpu).all()
+    assert ref_cpu.abs().max().item() > 0.0
+
+
+@pytest.mark.skipif(not _is_sm12x(), reason="Requires Blackwell SM120/SM121 GPU")
+@pytest.mark.parametrize("use_pdl", [False, True])
+def test_bvt33_hyb_int8_all_rates_regimes_splitk_and_prepacked_cuda(use_pdl: bool):
+    """SM120/SM121 end-to-end parity for HYB-INT8 across all 6 rates, Regimes 0/1(4W+8W)/2, exact SplitK, inhomogeneous row_scales, ungated relu2, and persistent-decode bvt5_int8_h128."""
+    import numpy as np
+
+    dev = torch.device("cuda:0")
+    rt, meta = _make_synthetic_bvt33_hyb_int8_runtime(
+        experts=12,
+        hidden=512,
+        inter=256,
+        topk=4,
+        device=dev,
+        gated=True,
+        activation="silu",
+        swiglu_limit=10.0,
+        regime1_max_m=128,
+        use_pdl=use_pdl,
+        inhomogeneous_scales=True,
+    )
+    bundle = prepare_trellismx_bvt32_experts(rt, meta, top_k=4)
+    att = trellismx_p8_attachment(bundle)
+    assert att is not None and att.contract.alphabet == "int8"
+
+    max_m = 192
+    progs = compile_bvt33_programs(rt.program_spec, max_m, 0)
+    rt.install_compiled_programs(progs, max_m, None)
+    scratch = torch.full(
+        (bvt33_capacity_scratch_nbytes(rt.program_spec, max_m),),
+        0x7F,
+        dtype=torch.uint8,
+        device=dev,
+    )
+
+    # 1. M=4 (R=16 <= 16 -> Split-K eligible, covers all 6 rates + invalid -1 route + inhomogeneous row_scales)
+    torch.manual_seed(7000 + int(use_pdl))
+    x4 = torch.randn((4, 512), dtype=torch.bfloat16, device=dev) * 0.5
+    ids4 = torch.tensor(
+        [[0, 1, 2, 3], [4, 5, 6, 7], [8, 9, 10, 11], [0, 5, 11, -1]],
+        dtype=torch.int32,
+        device=dev,
+    )
+    w4 = torch.softmax(torch.randn((4, 4), dtype=torch.float32, device=dev), dim=-1)
+    w4[-1, -1] = 0.0
+
+    ref4 = _golden_bvt33_hyb_int8_forward_py(rt, x4, w4, ids4)
+    assert torch.isfinite(ref4).all()
+
+    out_r0_sk1 = torch.empty((4, 512), dtype=torch.bfloat16, device=dev)
+    out_r0_sk2 = torch.empty((4, 512), dtype=torch.bfloat16, device=dev)
+    out_r0_sk4 = torch.empty((4, 512), dtype=torch.bfloat16, device=dev)
+    out_r1_4w = torch.empty((4, 512), dtype=torch.bfloat16, device=dev)
+    out_r1_8w = torch.empty((4, 512), dtype=torch.bfloat16, device=dev)
+    out_r2 = torch.empty((4, 512), dtype=torch.bfloat16, device=dev)
+
+    rt(x4, w4, ids4, out_r0_sk1, scratch=scratch, force_regime=0, force_dec_split_k=1)
+    scratch.fill_(0x7F)
+    rt(x4, w4, ids4, out_r0_sk2, scratch=scratch, force_regime=0, force_dec_split_k=2)
+    scratch.fill_(0x7F)
+    rt(x4, w4, ids4, out_r0_sk4, scratch=scratch, force_regime=0, force_dec_split_k=4)
+    scratch.fill_(0x7F)
+    rt(x4, w4, ids4, out_r1_4w, scratch=scratch, force_regime=1, force_m16_w1="4w")
+    scratch.fill_(0x7F)
+    rt(x4, w4, ids4, out_r1_8w, scratch=scratch, force_regime=1, force_m16_w1="8w")
+    scratch.fill_(0x7F)
+    rt(x4, w4, ids4, out_r2, scratch=scratch, force_regime=2)
+    torch.cuda.synchronize()
+
+    for label, out_t in (
+        ("R0_sk1", out_r0_sk1),
+        ("R0_sk2", out_r0_sk2),
+        ("R0_sk4", out_r0_sk4),
+        ("R1_4W", out_r1_4w),
+        ("R1_8W", out_r1_8w),
+        ("R2", out_r2),
+    ):
+        assert torch.isfinite(out_t).all(), f"HYB-INT8 {label}: non-finite output"
+        cos = torch.nn.functional.cosine_similarity(
+            out_t.cpu().float().flatten(), ref4.flatten(), dim=0
+        ).item()
+        assert cos > 0.998, f"HYB-INT8 {label} vs golden mismatch: cos={cos:.6f}"
+
+    # Int32 Split-K MUST be 0-ULP bit-exact vs non-Split-K!
+    assert torch.equal(out_r0_sk1, out_r0_sk2), "HYB-INT8 SplitK=2 not 0-ULP identical to SplitK=1"
+    assert torch.equal(out_r0_sk1, out_r0_sk4), "HYB-INT8 SplitK=4 not 0-ULP identical to SplitK=1"
+
+    # Cross-regime parity across R0 / R1(4W & 8W) / R2
+    assert (
+        torch.nn.functional.cosine_similarity(
+            out_r0_sk1.float().flatten(), out_r1_4w.float().flatten(), dim=0
+        ).item()
+        > 0.999
+    )
+    assert (
+        torch.nn.functional.cosine_similarity(
+            out_r1_4w.float().flatten(), out_r1_8w.float().flatten(), dim=0
+        ).item()
+        > 0.9995
+    )
+    assert (
+        torch.nn.functional.cosine_similarity(
+            out_r1_4w.float().flatten(), out_r2.float().flatten(), dim=0
+        ).item()
+        > 0.999
+    )
+
+    # 2. Persistent-decode Stage-2 path (p8_input_mode="bvt5_int8_h128"):
+    #    Simulate Stage-1 H128+K32_PERM FP16 + per-H512-chunk amax -> FinalizePrepAInt8 -> run_routed_fc1_fc2
+    scratch.fill_(0x7F)
+    views = rt.scratch_views(4, scratch)
+    h128 = _h128_matrix_f32()
+    x4_h = (x4.cpu().float().numpy().reshape(4, -1, 128) @ h128).reshape(4, 512)
+    x4_perm = _k32_perm_128(x4_h.reshape(4, -1, 128)).reshape(4, 512)
+    chunk_amax = np.max(np.abs(x4_perm.reshape(4, 512 // 512, 512)), axis=-1).astype(np.float32)
+    views["packed_a"].copy_(torch.from_numpy(x4_perm).to(device=dev, dtype=torch.float16))
+    views["scale_flat"].copy_(torch.from_numpy(chunk_amax).to(device=dev, dtype=torch.float32))
+    route_buf, is_fp16 = rt.run_routed_fc1_fc2(
+        w4, ids4, scratch=scratch, prepacked_input=True
+    )
+    torch.cuda.synchronize()
+    assert is_fp16 is True and route_buf.shape == (4, 4, 512)
+    prepacked_out = (route_buf.float() * w4.unsqueeze(-1)).sum(dim=1).to(torch.bfloat16)
+    cos_pre = torch.nn.functional.cosine_similarity(
+        prepacked_out.float().flatten(), out_r0_sk1.float().flatten(), dim=0
+    ).item()
+    assert cos_pre > 0.9995, f"HYB-INT8 bvt5_int8_h128 prepacked mismatch: cos={cos_pre:.6f}"
+
+    # 3. Prefill M=192 (> regime1_max_m=128) + skip_zero_scatter=True
+    x192 = torch.randn((192, 512), dtype=torch.bfloat16, device=dev) * 0.25
+    ids192 = torch.randint(0, 12, (192, 4), dtype=torch.int32, device=dev)
+    w192 = torch.softmax(torch.randn((192, 4), dtype=torch.float32, device=dev), dim=-1)
+    out192 = torch.empty((192, 512), dtype=torch.bfloat16, device=dev)
+    rt(x192, w192, ids192, out192, scratch=scratch)
+    base192 = torch.randn((192, 512), dtype=torch.bfloat16, device=dev) * 0.5
+    out192_acc = base192.clone()
+    rt(x192, w192, ids192, out192_acc, scratch=scratch, skip_zero_scatter=True)
+    torch.cuda.synchronize()
+    assert torch.isfinite(out192).all() and torch.isfinite(out192_acc).all()
+    exp192 = (base192.float() + out192.float()).to(torch.bfloat16)
+    assert (out192_acc.float() - exp192.float()).abs().max().item() <= 5e-2
+
+    # 4. Ungated clamped_relu2 HYB-INT8 (gated=False) across Regimes 0/1/2
+    if not use_pdl:
+        rt_ug, _ = _make_synthetic_bvt33_hyb_int8_runtime(
+            experts=6,
+            hidden=512,
+            inter=256,
+            topk=2,
+            device=dev,
+            gated=False,
+            activation="clamped_relu2",
+            swiglu_limit=16.0,
+            regime1_max_m=128,
+            use_pdl=True,
+        )
+        progs_ug = compile_bvt33_programs(rt_ug.program_spec, 192, 0)
+        rt_ug.install_compiled_programs(progs_ug, 192, None)
+        scratch_ug = torch.empty(
+            bvt33_capacity_scratch_nbytes(rt_ug.program_spec, 192),
+            dtype=torch.uint8,
+            device=dev,
+        )
+        ids_ug = torch.tensor(
+            [[0, 1], [2, 3], [4, 5], [0, 5]], dtype=torch.int32, device=dev
+        )
+        w_ug = torch.tensor(
+            [[0.6, 0.4], [0.3, 0.7], [0.5, 0.5], [0.8, 0.2]],
+            dtype=torch.float32,
+            device=dev,
+        )
+        ref_ug = _golden_bvt33_hyb_int8_forward_py(rt_ug, x4, w_ug, ids_ug)
+        for reg in (0, 1, 2):
+            out_ug = torch.empty((4, 512), dtype=torch.bfloat16, device=dev)
+            rt_ug(x4, w_ug, ids_ug, out_ug, scratch=scratch_ug, force_regime=reg)
+            torch.cuda.synchronize()
+            assert torch.isfinite(out_ug).all()
+            cos_ug = torch.nn.functional.cosine_similarity(
+                out_ug.cpu().float().flatten(), ref_ug.flatten(), dim=0
+            ).item()
+            assert cos_ug > 0.998, f"HYB-INT8 ungated reg={reg} mismatch: cos={cos_ug:.6f}"

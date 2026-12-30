@@ -50,11 +50,13 @@ from b12x._lib.intrinsics.memory import (
     ld_global_v4_u32,
     ld_shared_v4_u32,
     shared_ptr_to_u32,
+    st_global_f32,
     st_global_u32,
+    st_global_v2_u32,
     st_global_v4_u32,
     st_shared_v4_u32,
 )
-from b12x._lib.intrinsics.packed import pack_f32x2_to_bfloat2
+from b12x._lib.intrinsics.packed import pack_f32x2_to_bfloat2, pack_f32x2_to_half2
 from b12x._lib.intrinsics.sync import (
     fence_acq_rel_gpu,
     ld_global_acquire_i32,
@@ -262,14 +264,14 @@ def _trellismx_input_h512_chunk_cta(
     y_norm_ptr: cute.Pointer,
     gate_up_suh: cute.Tensor,
     packed_a_ptr: cute.Pointer,
-    scale_flat_u8: cute.Tensor,
+    scale_flat_ptr: cute.Pointer,
     smem_h512: cute.Tensor,  # Float32[512]
     row: Int32,
     cidx: Int32,  # 0 .. (H // 512) - 1
     tid: Int32,  # 0 .. threads - 1 (128 or 256)
     *,
     hidden_size: cutlass.Constexpr[int],
-    p8_input_mode: cutlass.Constexpr[str],  # "1plane" or "rp2"
+    p8_input_mode: cutlass.Constexpr[str],  # "1plane", "rp2", "bvt32_h128", or "bvt5_int8_h128"
     rp2_stride: cutlass.Constexpr[int],
     threads: cutlass.Constexpr[int] = 128,
 ) -> None:
@@ -280,6 +282,10 @@ def _trellismx_input_h512_chunk_cta(
     while staying 0-ULP bit-identical to ``fused_input_boundary_quantized``.
     When ``p8_input_mode == "rp2"``, also writes the second-order residual carrier
     ``x_lo = v - dq(x_hi)`` at row ``row + rp2_stride`` matching ``P8NativeTPMoE``.
+    When ``p8_input_mode == "bvt5_int8_h128"``, skips FP16 truncation, H512, and
+    ``gate_up_suh``, writes H128+K32_PERM FP16 ``[M, H]`` to ``packed_a_ptr``, and writes
+    the per-H512-chunk FP32 amax ``[M, H // 512]`` to ``scale_flat_ptr`` for Stage-2
+    ``Bvt33FinalizePrepAInt8Kernel``.
     """
     offset = cidx * Int32(_H512_CHUNK)
     y_t = cute.make_tensor(
@@ -287,16 +293,16 @@ def _trellismx_input_h512_chunk_cta(
         cute.make_layout((Int64(1) << Int64(36),)),
     )
     row_off = Int64(row) * Int64(hidden_size)
-    # Step 1: BF16 -> FP32 in SMEM (bvt32_h128 skips FP16 truncation, H512, gate_up_suh; keeps H128 + K32_PERM).
+    # Step 1: BF16 -> FP32 in SMEM (bvt32_h128 / bvt5_int8_h128 skip FP16 truncation, H512, gate_up_suh; keep H128 + K32_PERM).
     for i in cutlass.range_constexpr(_H512_CHUNK // int(threads)):
         j = tid + Int32(i * int(threads))
-        if const_expr(p8_input_mode == "bvt32_h128"):
+        if const_expr(p8_input_mode in ("bvt32_h128", "bvt5_int8_h128")):
             smem_h512[j] = Float32(y_t[row_off + Int64(offset + j)])
         else:
             smem_h512[j] = Float32(Float16(y_t[row_off + Int64(offset + j)]))
     cute.arch.sync_threads()
 
-    if const_expr(p8_input_mode != "bvt32_h128"):
+    if const_expr(p8_input_mode not in ("bvt32_h128", "bvt5_int8_h128")):
         # Step 2: Exact normalized H512 (div.rn.f32 by SQRT512_F32).
         _hadamard_shared_cta(smem_h512, _H512_CHUNK, _H512_CHUNK, tid, threads)
 
@@ -311,90 +317,141 @@ def _trellismx_input_h512_chunk_cta(
     # Step 4: Exact normalized H128 (div.rn.f32 by SQRT128_F32).
     _hadamard_shared_cta(smem_h512, _H512_CHUNK, 128, tid, threads)
 
-    # Step 5: Parallel 8-thread-per-K32-block quantization (128 threads = 16 blocks x 8 lanes).
+    # Step 5: Parallel 8-thread-per-K32-block emit (128 threads = 16 blocks x 8 lanes).
     # Exact bitwise K32_PERMUTATION for (4*sub + 0..3): base_p + (0, 1, 8, 9).
     blocks = _H512_CHUNK // 32  # 16
     mx_blocks_per_row = hidden_size // 32
     pa_base_i64 = Int64(packed_a_ptr.toint())
-    if tid < Int32(128):
-        blk = tid >> Int32(3)  # 0..15
-        sub = tid & Int32(7)  # 0..7
-        base = blk * Int32(32)
-        i0 = sub << Int32(2)
-        base_p = (
-            ((i0 & Int32(4)) ^ ((i0 & Int32(16)) >> Int32(2)))
-            | ((i0 & Int32(8)) >> Int32(2))
-            | (i0 & Int32(16))
-        )
-        v0 = smem_h512[base + base_p]
-        v1 = smem_h512[base + base_p + Int32(1)]
-        v2 = smem_h512[base + base_p + Int32(8)]
-        v3 = smem_h512[base + base_p + Int32(9)]
-        amax = fmax_f32(
-            fmax_f32(fabs_f32(v0), fabs_f32(v1)),
-            fmax_f32(fabs_f32(v2), fabs_f32(v3)),
-        )
-        amax = fmax_f32(amax, cute.arch.shuffle_sync_bfly(amax, offset=4))
-        amax = fmax_f32(amax, cute.arch.shuffle_sync_bfly(amax, offset=2))
-        amax = fmax_f32(amax, cute.arch.shuffle_sync_bfly(amax, offset=1))
-
-        exponent = _ue8m0_exponent_s32(_div_rn_f32(amax, Float32(_E4M3_MAX_F32)))
-        scale = _pow2_s32(exponent)
-        if amax <= Float32(0.0):
-            scale = Float32(1.0)
-            exponent = Int32(0)
-
-        blk_idx = Int64(row) * Int64(mx_blocks_per_row) + Int64(
-            cidx * Int32(blocks) + blk
-        )
-        if sub == Int32(0):
-            scale_flat_u8[blk_idx] = Uint8(exponent + Int32(127))
-
-        w16_lo = _e4m3x2_rn_f32(_div_rn_f32(v1, scale), _div_rn_f32(v0, scale))
-        w16_hi = _e4m3x2_rn_f32(_div_rn_f32(v3, scale), _div_rn_f32(v2, scale))
-        w32 = (w16_lo & Uint32(0xFFFF)) | ((w16_hi & Uint32(0xFFFF)) << Uint32(16))
-        byte_base = blk_idx * Int64(32)
-        st_global_u32(pa_base_i64 + byte_base + Int64(sub << Int32(2)), w32)
-
-        if const_expr(p8_input_mode == "rp2"):
-            h0, h1, h2, h3 = cvt_e4m3x4_to_f32x4(w32)
-            d0 = _sub_rn_f32(v0, _mul_rn_f32(h0, scale))
-            d1 = _sub_rn_f32(v1, _mul_rn_f32(h1, scale))
-            d2 = _sub_rn_f32(v2, _mul_rn_f32(h2, scale))
-            d3 = _sub_rn_f32(v3, _mul_rn_f32(h3, scale))
-            rp2_amax = fmax_f32(
-                fmax_f32(fabs_f32(d0), fabs_f32(d1)),
-                fmax_f32(fabs_f32(d2), fabs_f32(d3)),
+    if const_expr(p8_input_mode == "bvt5_int8_h128"):
+        cmax = Float32(0.0)
+        if tid < Int32(128):
+            blk = tid >> Int32(3)  # 0..15
+            sub = tid & Int32(7)  # 0..7
+            base = blk * Int32(32)
+            i0 = sub << Int32(2)
+            base_p = (
+                ((i0 & Int32(4)) ^ ((i0 & Int32(16)) >> Int32(2)))
+                | ((i0 & Int32(8)) >> Int32(2))
+                | (i0 & Int32(16))
             )
-            rp2_amax = fmax_f32(
-                rp2_amax, cute.arch.shuffle_sync_bfly(rp2_amax, offset=4)
+            v0 = smem_h512[base + base_p]
+            v1 = smem_h512[base + base_p + Int32(1)]
+            v2 = smem_h512[base + base_p + Int32(8)]
+            v3 = smem_h512[base + base_p + Int32(9)]
+            blk_idx = Int64(row) * Int64(mx_blocks_per_row) + Int64(
+                cidx * Int32(blocks) + blk
             )
-            rp2_amax = fmax_f32(
-                rp2_amax, cute.arch.shuffle_sync_bfly(rp2_amax, offset=2)
+            st_global_v2_u32(
+                pa_base_i64 + blk_idx * Int64(64) + Int64(sub << Int32(3)),
+                pack_f32x2_to_half2(v0, v1),
+                pack_f32x2_to_half2(v2, v3),
             )
-            rp2_amax = fmax_f32(
-                rp2_amax, cute.arch.shuffle_sync_bfly(rp2_amax, offset=1)
+            cmax = fmax_f32(
+                fmax_f32(fabs_f32(v0), fabs_f32(v1)),
+                fmax_f32(fabs_f32(v2), fabs_f32(v3)),
             )
+            cmax = fmax_f32(cmax, cute.arch.shuffle_sync_bfly(cmax, offset=16))
+            cmax = fmax_f32(cmax, cute.arch.shuffle_sync_bfly(cmax, offset=8))
+            cmax = fmax_f32(cmax, cute.arch.shuffle_sync_bfly(cmax, offset=4))
+            cmax = fmax_f32(cmax, cute.arch.shuffle_sync_bfly(cmax, offset=2))
+            cmax = fmax_f32(cmax, cute.arch.shuffle_sync_bfly(cmax, offset=1))
+        cute.arch.sync_threads()
+        if tid < Int32(128) and (tid & Int32(31)) == Int32(0):
+            smem_h512[tid >> Int32(5)] = cmax
+        cute.arch.sync_threads()
+        if tid == Int32(0):
+            chunk_amax = fmax_f32(
+                fmax_f32(smem_h512[Int32(0)], smem_h512[Int32(1)]),
+                fmax_f32(smem_h512[Int32(2)], smem_h512[Int32(3)]),
+            )
+            num_chunks = hidden_size // _H512_CHUNK
+            st_global_f32(
+                Int64(scale_flat_ptr.toint())
+                + (Int64(row) * Int64(num_chunks) + Int64(cidx)) * Int64(4),
+                chunk_amax,
+            )
+        cute.arch.sync_threads()
+    else:
+        scale_flat_u8 = _flat(scale_flat_ptr, 32)
+        if tid < Int32(128):
+            blk = tid >> Int32(3)  # 0..15
+            sub = tid & Int32(7)  # 0..7
+            base = blk * Int32(32)
+            i0 = sub << Int32(2)
+            base_p = (
+                ((i0 & Int32(4)) ^ ((i0 & Int32(16)) >> Int32(2)))
+                | ((i0 & Int32(8)) >> Int32(2))
+                | (i0 & Int32(16))
+            )
+            v0 = smem_h512[base + base_p]
+            v1 = smem_h512[base + base_p + Int32(1)]
+            v2 = smem_h512[base + base_p + Int32(8)]
+            v3 = smem_h512[base + base_p + Int32(9)]
+            amax = fmax_f32(
+                fmax_f32(fabs_f32(v0), fabs_f32(v1)),
+                fmax_f32(fabs_f32(v2), fabs_f32(v3)),
+            )
+            amax = fmax_f32(amax, cute.arch.shuffle_sync_bfly(amax, offset=4))
+            amax = fmax_f32(amax, cute.arch.shuffle_sync_bfly(amax, offset=2))
+            amax = fmax_f32(amax, cute.arch.shuffle_sync_bfly(amax, offset=1))
 
-            rp2_exp = _ue8m0_exponent_s32(_div_rn_f32(rp2_amax, Float32(_E4M3_MAX_F32)))
-            rp2_sc = _pow2_s32(rp2_exp)
-            if rp2_amax <= Float32(0.0):
-                rp2_sc = Float32(1.0)
-                rp2_exp = Int32(0)
+            exponent = _ue8m0_exponent_s32(_div_rn_f32(amax, Float32(_E4M3_MAX_F32)))
+            scale = _pow2_s32(exponent)
+            if amax <= Float32(0.0):
+                scale = Float32(1.0)
+                exponent = Int32(0)
 
-            rp2_blk = blk_idx + Int64(rp2_stride * mx_blocks_per_row)
+            blk_idx = Int64(row) * Int64(mx_blocks_per_row) + Int64(
+                cidx * Int32(blocks) + blk
+            )
             if sub == Int32(0):
-                scale_flat_u8[rp2_blk] = Uint8(rp2_exp + Int32(127))
-            rw16_lo = _e4m3x2_rn_f32(_div_rn_f32(d1, rp2_sc), _div_rn_f32(d0, rp2_sc))
-            rw16_hi = _e4m3x2_rn_f32(_div_rn_f32(d3, rp2_sc), _div_rn_f32(d2, rp2_sc))
-            rw32 = (rw16_lo & Uint32(0xFFFF)) | (
-                (rw16_hi & Uint32(0xFFFF)) << Uint32(16)
-            )
-            st_global_u32(
-                pa_base_i64 + rp2_blk * Int64(32) + Int64(sub << Int32(2)),
-                rw32,
-            )
-    cute.arch.sync_threads()
+                scale_flat_u8[blk_idx] = Uint8(exponent + Int32(127))
+
+            w16_lo = _e4m3x2_rn_f32(_div_rn_f32(v1, scale), _div_rn_f32(v0, scale))
+            w16_hi = _e4m3x2_rn_f32(_div_rn_f32(v3, scale), _div_rn_f32(v2, scale))
+            w32 = (w16_lo & Uint32(0xFFFF)) | ((w16_hi & Uint32(0xFFFF)) << Uint32(16))
+            byte_base = blk_idx * Int64(32)
+            st_global_u32(pa_base_i64 + byte_base + Int64(sub << Int32(2)), w32)
+
+            if const_expr(p8_input_mode == "rp2"):
+                h0, h1, h2, h3 = cvt_e4m3x4_to_f32x4(w32)
+                d0 = _sub_rn_f32(v0, _mul_rn_f32(h0, scale))
+                d1 = _sub_rn_f32(v1, _mul_rn_f32(h1, scale))
+                d2 = _sub_rn_f32(v2, _mul_rn_f32(h2, scale))
+                d3 = _sub_rn_f32(v3, _mul_rn_f32(h3, scale))
+                rp2_amax = fmax_f32(
+                    fmax_f32(fabs_f32(d0), fabs_f32(d1)),
+                    fmax_f32(fabs_f32(d2), fabs_f32(d3)),
+                )
+                rp2_amax = fmax_f32(
+                    rp2_amax, cute.arch.shuffle_sync_bfly(rp2_amax, offset=4)
+                )
+                rp2_amax = fmax_f32(
+                    rp2_amax, cute.arch.shuffle_sync_bfly(rp2_amax, offset=2)
+                )
+                rp2_amax = fmax_f32(
+                    rp2_amax, cute.arch.shuffle_sync_bfly(rp2_amax, offset=1)
+                )
+
+                rp2_exp = _ue8m0_exponent_s32(_div_rn_f32(rp2_amax, Float32(_E4M3_MAX_F32)))
+                rp2_sc = _pow2_s32(rp2_exp)
+                if rp2_amax <= Float32(0.0):
+                    rp2_sc = Float32(1.0)
+                    rp2_exp = Int32(0)
+
+                rp2_blk = blk_idx + Int64(rp2_stride * mx_blocks_per_row)
+                if sub == Int32(0):
+                    scale_flat_u8[rp2_blk] = Uint8(rp2_exp + Int32(127))
+                rw16_lo = _e4m3x2_rn_f32(_div_rn_f32(d1, rp2_sc), _div_rn_f32(d0, rp2_sc))
+                rw16_hi = _e4m3x2_rn_f32(_div_rn_f32(d3, rp2_sc), _div_rn_f32(d2, rp2_sc))
+                rw32 = (rw16_lo & Uint32(0xFFFF)) | (
+                    (rw16_hi & Uint32(0xFFFF)) << Uint32(16)
+                )
+                st_global_u32(
+                    pa_base_i64 + rp2_blk * Int64(32) + Int64(sub << Int32(2)),
+                    rw32,
+                )
+        cute.arch.sync_threads()
 
 
 @cute.jit
@@ -2304,9 +2361,7 @@ class TrellisMXPreFfnKernel:
         dummy_meta = _flat(_sptr(scratch_ptr, Int32, layout.wo_tile_ready_off), 16)
         gate_up_suh_t = _flat(load_arg_ptr(args_ptr, TMX_PRE_GATE_UP_SUH, Float16), 20)
         p8_packed_a_p = load_arg_ptr(args_ptr, TMX_PRE_P8_PACKED_A, Uint8)
-        p8_scale_flat_t = _flat(
-            load_arg_ptr(args_ptr, TMX_PRE_P8_SCALE_FLAT, Uint8), 32
-        )
+        p8_scale_flat_p = load_arg_ptr(args_ptr, TMX_PRE_P8_SCALE_FLAT, Uint8)
 
         if use_fast_router or (
             grid_ctas >= Int32(router_ctas) + eff_sh_ctas + Int32(self.num_h512)
@@ -2642,7 +2697,7 @@ class TrellisMXPreFfnKernel:
                         _sptr(scratch_ptr, BFloat16, layout.y_ffn_norm_off),
                         gate_up_suh_t,
                         p8_packed_a_p,
-                        p8_scale_flat_t,
+                        p8_scale_flat_p,
                         smem_h512,
                         bi // Int32(self.num_h512),
                         bi % Int32(self.num_h512),
@@ -2896,7 +2951,7 @@ class TrellisMXPreFfnKernel:
                     _sptr(scratch_ptr, BFloat16, layout.y_ffn_norm_off),
                     gate_up_suh_t,
                     p8_packed_a_p,
-                    p8_scale_flat_t,
+                    p8_scale_flat_p,
                     smem_h512,
                     bi // Int32(self.num_h512),
                     bi % Int32(self.num_h512),
@@ -4945,7 +5000,14 @@ def compile_trellismx_decode_pre_ffn(
             f"TrellisMXPreFfnKernel {kernel.p8_input_mode} "
             f"(rp2_stride={kernel.rp2_stride}, rows={m})"
         )
-        req_pa_bytes = req_p8_rows * int(kernel.hidden_size)
+        if kernel.p8_input_mode == "bvt5_int8_h128":
+            req_pa_bytes = req_p8_rows * int(kernel.hidden_size) * 2
+            req_sf_bytes = req_p8_rows * (int(kernel.hidden_size) // _H512_CHUNK) * 4
+            sf_align = 4
+        else:
+            req_pa_bytes = req_p8_rows * int(kernel.hidden_size)
+            req_sf_bytes = req_p8_rows * (int(kernel.hidden_size) // 32)
+            sf_align = 1
         _validate_contiguous_output_buffer(
             p8_packed_a,
             name="p8_packed_a",
@@ -4953,12 +5015,11 @@ def compile_trellismx_decode_pre_ffn(
             align_bytes=4,
             label=p8_label,
         )
-        req_sf_bytes = req_p8_rows * (int(kernel.hidden_size) // 32)
         _validate_contiguous_output_buffer(
             p8_scale_flat,
             name="p8_scale_flat",
             required_bytes=req_sf_bytes,
-            align_bytes=1,
+            align_bytes=sf_align,
             label=p8_label,
         )
         measured_bpsm = bundle.measured_bpsm

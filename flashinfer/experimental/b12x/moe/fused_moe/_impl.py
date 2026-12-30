@@ -10476,10 +10476,10 @@ class _PreparedW4A8TrellisWeights:
             raise ValueError(
                 f"prepared W4A8 trellis bits must be 2, 3 or 4; got {self.trellis_bits!r}"
             ) from exc
-        if self.trellis_alphabet not in ("e4m3", "e2m1", "hybrid"):
+        if self.trellis_alphabet not in ("e4m3", "e2m1", "hybrid", "int8"):
             raise ValueError(
-                "prepared W4A8 trellis alphabet must be 'e4m3', 'e2m1', or "
-                f"'hybrid'; got {self.trellis_alphabet!r}"
+                "prepared W4A8 trellis alphabet must be 'e4m3', 'e2m1', "
+                f"'hybrid', or 'int8'; got {self.trellis_alphabet!r}"
             )
         if self.intermediate_rotations.dtype != torch.float16:
             raise TypeError("prepared W4A8 trellis rotations must be fp16")

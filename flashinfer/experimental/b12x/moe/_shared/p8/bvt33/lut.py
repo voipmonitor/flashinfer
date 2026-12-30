@@ -18,6 +18,15 @@ _BVT3_KMIX = 0xCB622CEC
 _BVT3_KADD = 0x85EBCA6B
 
 CODEC_CONTRACT_PAIR_E4M3_V1 = "bvt_pair_e4m3_v1"
+CODEC_CONTRACT_PAIR_INT8_V1 = "bvt_pair_int8_v1"
+CODEC_CONTRACTS: frozenset[str] = frozenset(
+    {CODEC_CONTRACT_PAIR_E4M3_V1, CODEC_CONTRACT_PAIR_INT8_V1}
+)
+ALPHABETS: frozenset[str] = frozenset({"e4m3", "int8"})
+CANONICAL_HYB_INT8_8K_D2_SHA256 = (
+    "ec42bc5c6c6898350a8e83744d0d9cb9bb51ca7fd7b904ea600035bdc7c9ba4a"
+)
+CANONICAL_HYB_INT8_8K_D2_RMS = 33.41075522
 MIN_LUT_ENTRIES = 16
 MAX_LUT_ENTRIES = 16384
 MAX_LUT_BYTES = MAX_LUT_ENTRIES * 2  # 32 KiB
@@ -94,14 +103,25 @@ def validate_codebook_lut_u16(
     lut: torch.Tensor | np.ndarray,
     *,
     active_rate_ids: Iterable[int] | None = None,
+    alphabet: str = "e4m3",
 ) -> tuple[np.ndarray, int, int]:
-    """Validate a 1D `[lut_entries]` or 2D `[num_luts, lut_entries]` uint16 E4M3x2 codebook LUT.
+    """Validate a 1D `[lut_entries]` or 2D `[num_luts, lut_entries]` uint16 codebook LUT.
 
     Returns ``(arr_2d_u16, num_luts, lut_entries)`` where ``arr_2d_u16`` is contiguous
     ``uint16[num_luts, lut_entries]``. Fails closed on bad dtype/shape, non-power-of-two
     ``lut_entries`` outside ``[16, 16384]`` (``32 B .. 32 KiB``), insufficient ``num_luts``
-    for ``active_rate_ids``, or any OCP FP8 E4M3 NaN/Inf byte (``0x7F``/``0xFF``) in any active row.
+    for ``active_rate_ids``, or invalid bytes in any active row:
+      - ``alphabet == "e4m3"``: forbids any OCP FP8 E4M3 NaN/Inf byte (``0x7F`` / ``0xFF``).
+      - ``alphabet == "int8"``: forbids any byte with bit 7 set (``>= 0x80``), guaranteeing
+        every magnitude byte lies strictly in ``[0..127]`` for carry-free 2-op SWAR s8 negation
+        (allowing ``0x7F == +127`` and ``0x00 == 0``).
     """
+    resolved_alphabet = str(alphabet).strip().lower()
+    if resolved_alphabet not in ALPHABETS:
+        raise ValueError(
+            f"codebook_lut_u16 unsupported alphabet={alphabet!r}; expected one of {sorted(ALPHABETS)}"
+        )
+
     if isinstance(lut, torch.Tensor):
         raw = np.ascontiguousarray(lut.detach().cpu().numpy())
     else:
@@ -162,10 +182,17 @@ def validate_codebook_lut_u16(
 
     for row in active_rows:
         row_bytes = arr2d[row].view(np.uint8)
-        if bool(((row_bytes & np.uint8(0x7F)) == np.uint8(0x7F)).any()):
-            raise ValueError(
-                f"codebook_lut_u16 row {row} contains forbidden OCP FP8 E4M3 NaN/Inf byte (0x7F or 0xFF)"
-            )
+        if resolved_alphabet == "e4m3":
+            if bool(((row_bytes & np.uint8(0x7F)) == np.uint8(0x7F)).any()):
+                raise ValueError(
+                    f"codebook_lut_u16 row {row} contains forbidden OCP FP8 E4M3 NaN/Inf byte (0x7F or 0xFF)"
+                )
+        else:
+            if bool(((row_bytes & np.uint8(0x80)) != 0).any()):
+                raise ValueError(
+                    f"codebook_lut_u16 row {row} contains byte >= 0x80 (bit 7 set), "
+                    "forbidden for alphabet='int8' carry-free SWAR s8 negation"
+                )
     return arr2d, num_luts, lut_entries
 
 
@@ -173,10 +200,31 @@ def codebook_lut_sha256(
     lut: torch.Tensor | np.ndarray,
     *,
     active_rate_ids: Iterable[int] | None = None,
+    alphabet: str = "e4m3",
 ) -> str:
     """Return canonical SHA-256 hex digest of a validated codebook LUT."""
-    arr2d, _, _ = validate_codebook_lut_u16(lut, active_rate_ids=active_rate_ids)
+    arr2d, _, _ = validate_codebook_lut_u16(
+        lut, active_rate_ids=active_rate_ids, alphabet=alphabet
+    )
     return hashlib.sha256(arr2d.tobytes()).hexdigest()
+
+
+def codebook_lut_int8_rms(
+    lut: torch.Tensor | np.ndarray,
+    *,
+    active_rate_ids: Iterable[int] | None = None,
+) -> float:
+    """Return exact float64 RMS of magnitude bytes across active rows of an int8 codebook LUT."""
+    arr2d, num_luts, _ = validate_codebook_lut_u16(
+        lut, active_rate_ids=active_rate_ids, alphabet="int8"
+    )
+    if active_rate_ids is not None and num_luts > 1:
+        rows = sorted({int(r) for r in active_rate_ids})
+        sel = arr2d[rows] if rows else arr2d
+    else:
+        sel = arr2d
+    vals = sel.view(np.uint8).astype(np.float64)
+    return float(np.sqrt(np.mean(vals**2)))
 
 
 def validate_pair8k_expert_rates(
@@ -295,3 +343,40 @@ def build_canonical_hyb_e4m3_u16(
 
 def build_canonical_hyb8k_d2_u16(n_entries: int = 4096, sigma: float = 16.0) -> np.ndarray:
     return build_canonical_hyb_e4m3_u16(n_entries=n_entries, is_d4=False, sigma=sigma)
+
+
+@functools.lru_cache(maxsize=4)
+def build_canonical_hyb_int8_8k_d2_u16(sigma_max: float = 3.8) -> np.ndarray:
+    """Return bit-exact deterministic canonical 4096-entry uint16 (u7|u7) HYB-INT8 LUT.
+
+    Derived directly from ``build_canonical_hyb8k_d2_u16()``:
+      - Default ``sigma_max=3.8`` matches SHA-256
+        ``ec42bc5c6c6898350a8e83744d0d9cb9bb51ca7fd7b904ea600035bdc7c9ba4a``
+        and RMS ``33.41075522``.
+      - Every byte lies strictly in ``[0..127]`` (bit 7 == 0) for carry-free 2-op SWAR s8 negation.
+    """
+    p1_u16 = build_canonical_hyb8k_d2_u16(n_entries=4096, sigma=16.0)
+    e4m3_pos = np.zeros(128, dtype=np.float64)
+    for code in range(128):
+        exp = (code >> 3) & 0xF
+        man = code & 0x7
+        if exp == 0:
+            e4m3_pos[code] = (man / 8.0) * (2.0**-6)
+        elif exp == 15 and man == 7:
+            e4m3_pos[code] = np.nan
+        else:
+            e4m3_pos[code] = (1.0 + man / 8.0) * (2.0 ** (exp - 7))
+    b0 = (p1_u16 & np.uint16(0xFF)).astype(np.uint8)
+    b1 = (p1_u16 >> np.uint16(8)).astype(np.uint8)
+    p1_v0 = e4m3_pos[b0]
+    p1_v1 = e4m3_pos[b1]
+    p1_rms = float(np.sqrt(np.mean(np.stack((p1_v0, p1_v1), axis=-1) ** 2)))
+    v0 = p1_v0 / p1_rms
+    v1 = p1_v1 / p1_rms
+    i0 = np.clip(np.round(v0 * (127.0 / float(sigma_max))), 0, 127).astype(np.uint16)
+    i1 = np.clip(np.round(v1 * (127.0 / float(sigma_max))), 0, 127).astype(np.uint16)
+    lu = np.ascontiguousarray((i0 | (i1 << np.uint16(8))).astype(np.uint16))
+    if bool(((lu.view(np.uint8) & np.uint8(0x80)) != 0).any()):
+        raise ValueError("Bit-7 set in canonical HYB-INT8 LUT")
+    lu.setflags(write=False)
+    return lu

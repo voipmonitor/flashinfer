@@ -13,8 +13,8 @@ RATE_TILE_U32 = {"k2": 16, "p25": 20, "k3": 24, "k4": 32, "k5": 40}
 PER_EXPERT_SCHEMA = "glm53-p8-coupled-h512-h128-tp4-rank-per-expert.v1"
 PER_EXPERT_SCHEMA_V2 = "trellismx-p8-coupled-per-expert-rank.v2"
 PER_EXPERT_SCHEMAS = (PER_EXPERT_SCHEMA, PER_EXPERT_SCHEMA_V2)
-SUPPORTED_ALPHABETS = frozenset({"e4m3", "e2m1", "hybrid"})
-COMPANDER_SCALE_BY_ALPHABET = {"e4m3": 2.0, "e2m1": 1.4, "hybrid": 2.0}
+SUPPORTED_ALPHABETS = frozenset({"e4m3", "e2m1", "hybrid", "int8"})
+COMPANDER_SCALE_BY_ALPHABET = {"e4m3": 2.0, "e2m1": 1.4, "hybrid": 2.0, "int8": 1.0}
 CSF_ROW_BASE_ENCODING = "ue8m0-row-base-offset1-u32-exceptions.v1"
 CSF_ROW_BASE_ACCEPTED = frozenset(
     {

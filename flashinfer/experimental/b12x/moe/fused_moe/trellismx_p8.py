@@ -435,6 +435,7 @@ class TrellisMxP8Contract:
     apply_h128_in: bool = True
     apply_h128_mid: bool = True
     w2_output_h512_fused: bool = False
+    lut_rms: float = 1.0
 
     def computation(self) -> dict[str, object]:
         """Every field but the device (a descriptor may be relocated)."""
@@ -463,6 +464,8 @@ class TrellisMxP8Contract:
             out["apply_h128_in"] = bool(self.apply_h128_in)
             out["apply_h128_mid"] = bool(self.apply_h128_mid)
             out["w2_output_h512_fused"] = bool(self.w2_output_h512_fused)
+            if self.alphabet == "int8":
+                out["lut_rms"] = float(self.lut_rms)
         return out
 
 
@@ -1553,7 +1556,7 @@ def _check_activation(
             and activation.swiglu_alpha in (None, 1.0)
             and activation.swiglu_beta in (None, 0.0)
             and activation.io_dtype == torch.bfloat16,
-            "a bvt_pair_e4m3_v1 P8 runtime serves BF16 silu/gated_relu2 plans with finite "
+            "a bvt_pair_e4m3_v1 / bvt_pair_int8_v1 P8 runtime serves BF16 silu/gated_relu2 plans with finite "
             f"swiglu_limit >= 0.0; the bundle declares {activation}",
         )
         return
@@ -1620,7 +1623,10 @@ def attach_trellismx_p8_runtime(
         )
     if _capturing():
         raise RuntimeError("attach a P8 runtime outside CUDA graph capture")
-    is_general_bvt = str(getattr(runtime, "codec_contract", "")) == "bvt_pair_e4m3_v1"
+    is_general_bvt = str(getattr(runtime, "codec_contract", "")) in (
+        "bvt_pair_e4m3_v1",
+        "bvt_pair_int8_v1",
+    )
     _check_activation(experts, allow_general_bvt=is_general_bvt)
 
     backend.verify(digests=fresh_digests)
@@ -1685,6 +1691,7 @@ def attach_trellismx_p8_runtime(
         apply_h128_in=bool(getattr(runtime, "apply_h128_in", True)),
         apply_h128_mid=bool(getattr(runtime, "apply_h128_mid", True)),
         w2_output_h512_fused=bool(getattr(runtime, "w2_output_h512_fused", False)),
+        lut_rms=float(getattr(runtime, "lut_rms", 1.0)),
     )
     _require(
         getattr(record, "trellis_alphabet", "e4m3") == runtime_alphabet,
@@ -2136,6 +2143,7 @@ def prepare_trellismx_bvt32_experts(
         apply_h128_in=bool(getattr(runtime, "apply_h128_in", True)),
         apply_h128_mid=bool(getattr(runtime, "apply_h128_mid", True)),
         w2_output_h512_fused=bool(getattr(runtime, "w2_output_h512_fused", False)),
+        lut_rms=float(getattr(runtime, "lut_rms", 1.0)),
     )
     attachment = TrellisMxP8Attachment(
         runtime=runtime,

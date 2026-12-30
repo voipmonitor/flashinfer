@@ -1374,6 +1374,14 @@ __all__ = [
     "bvt33_load_raw_half_const",
     "bvt33_unpack_qmma_pair8k",
     "create_l2_evict_first_policy",
+    "b33_hyb_d2_unpack_2pairs_s8",
+    "b33_dp4a_s32",
+    "b33_mma_4x_s8",
+    "b33_cvt_f32_s32",
+    "b33_shfl_xor_i32",
+    "b33_pack_s8x4_rne_f32",
+    "bvt33_unpack_n32k64_s8_ni",
+    "bvt33_dp4a_n32k64_s8_ni",
 ]
 
 
@@ -1955,3 +1963,327 @@ def bvt33_dot_n32k64_h2x4_ni(
         p2 = b33_hyb_d2_decode_u16(w2, s_lut, win_mask, sr, lb)
         p3 = b33_hyb_d2_decode_u16(w3, s_lut, win_mask, sr, lb)
     return b33_e4m3x2x4_dot_h2x4_f32(p0, p1, p2, p3, x0, x1, x2, x3)
+
+
+# =============================================================================
+# 7. BVT v5 HYB-INT8 (`bvt_pair_int8_v1`, `hyb_n32k64`, `hash_msb_d2`) Ops
+#    Carry-free 0-safe 2-op SWAR s8 unpack + dp4a.s32.s32 + m16n8k32 s8 MMA!
+# =============================================================================
+
+
+@dsl_user_op
+def b33_hyb_d2_unpack_2pairs_s8(
+    w0: Uint32,
+    w1: Uint32,
+    s_lut: Uint32,
+    win_mask: cutlass.Constexpr[int],
+    srb: cutlass.Constexpr[int],
+    bm: cutlass.Constexpr[int],
+    *,
+    loc=None,
+    ip=None,
+) -> Uint32:
+    """Fused 2-pair HYB-INT8 unpack -> 1x u32 (4 signed int8 weights) via carry-free 0-safe 2-op SWAR negation.
+
+    Requires every LUT byte strictly in [0..127] (bit 7 == 0, enforced fail-closed by validate_codebook_lut_u16).
+    """
+    wm = int(win_mask)
+    srb_i = int(srb)
+    bm_i = int(bm)
+    asm = (
+        "{\n"
+        "  .reg .u32 h0, h1, t0, t1, p0;\n"
+        "  .reg .u16 q0, q1;\n"
+        f"  and.b32 t0, $1, {wm};\n"
+        f"  and.b32 t1, $2, {wm};\n"
+        "  mad.lo.u32 h0, t0, 0x61C86A4D, 0x85EBCA6B;\n"
+        "  mad.lo.u32 h1, t1, 0x61C86A4D, 0x85EBCA6B;\n"
+        f"  shr.u32 t0, h0, {srb_i}; and.b32 t0, t0, {bm_i}; add.u32 t0, $3, t0;\n"
+        f"  shr.u32 t1, h1, {srb_i}; and.b32 t1, t1, {bm_i}; add.u32 t1, $3, t1;\n"
+        "  ld.shared.u16 q0, [t0];\n"
+        "  ld.shared.u16 q1, [t1];\n"
+        "  shr.u32 h0, h0, 30; mul.lo.u32 t0, h0, 0x0081;\n"
+        "  shr.u32 h1, h1, 30; mad.lo.u32 t0, h1, 0x00810000, t0;\n"
+        "  and.b32 t0, t0, 0x01010101;\n"
+        "  sub.u32 t0, 0x80808080, t0;\n"
+        "  mov.b32 p0, {q0, q1};\n"
+        "  add.u32 p0, p0, t0;\n"
+        "  xor.b32 $0, p0, t0;\n"
+        "}"
+    )
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [
+                Uint32(w0).ir_value(loc=loc, ip=ip),
+                Uint32(w1).ir_value(loc=loc, ip=ip),
+                Uint32(s_lut).ir_value(loc=loc, ip=ip),
+            ],
+            asm,
+            "=r,r,r,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def b33_dp4a_s32(
+    acc: Int32, a: Uint32, b: Uint32, *, loc=None, ip=None
+) -> Int32:
+    """Signed int8x4 dot product accumulate into Int32: acc + dot_s8x4(a, b)."""
+    return Int32(
+        llvm.inline_asm(
+            T.i32(),
+            [
+                Uint32(a).ir_value(loc=loc, ip=ip),
+                Uint32(b).ir_value(loc=loc, ip=ip),
+                Int32(acc).ir_value(loc=loc, ip=ip),
+            ],
+            "dp4a.s32.s32 $0, $1, $2, $3;",
+            "=r,r,r,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def b33_mma_4x_s8(
+    d00: Int32,
+    d01: Int32,
+    d02: Int32,
+    d03: Int32,
+    d10: Int32,
+    d11: Int32,
+    d12: Int32,
+    d13: Int32,
+    d20: Int32,
+    d21: Int32,
+    d22: Int32,
+    d23: Int32,
+    d30: Int32,
+    d31: Int32,
+    d32: Int32,
+    d33: Int32,
+    a0: Uint32,
+    a1: Uint32,
+    a2: Uint32,
+    a3: Uint32,
+    b00: Uint32,
+    b01: Uint32,
+    b10: Uint32,
+    b11: Uint32,
+    b20: Uint32,
+    b21: Uint32,
+    b30: Uint32,
+    b31: Uint32,
+    *,
+    loc=None,
+    ip=None,
+) -> Tuple[Int32, ...]:
+    """Fused 4x SM120 INT8 Tensor Core MMA (m16n8k32.row.col.s32.s8.s8.s32, ZERO sfa/sfb)."""
+    asm = """
+        {
+            mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32
+            {$0, $1, $2, $3}, {$16, $17, $18, $19}, {$20, $21}, {$0, $1, $2, $3};
+            mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32
+            {$4, $5, $6, $7}, {$16, $17, $18, $19}, {$22, $23}, {$4, $5, $6, $7};
+            mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32
+            {$8, $9, $10, $11}, {$16, $17, $18, $19}, {$24, $25}, {$8, $9, $10, $11};
+            mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32
+            {$12, $13, $14, $15}, {$16, $17, $18, $19}, {$26, $27}, {$12, $13, $14, $15};
+        }
+        """
+    constraints = (
+        "=r,=r,=r,=r,=r,=r,=r,=r,=r,=r,=r,=r,=r,=r,=r,=r,"
+        "r,r,r,r,r,r,r,r,r,r,r,r,"
+        "0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15"
+    )
+    operands = [
+        Uint32(v).ir_value(loc=loc, ip=ip)
+        for v in (a0, a1, a2, a3, b00, b01, b10, b11, b20, b21, b30, b31)
+    ] + [
+        Int32(v).ir_value(loc=loc, ip=ip)
+        for v in (
+            d00,
+            d01,
+            d02,
+            d03,
+            d10,
+            d11,
+            d12,
+            d13,
+            d20,
+            d21,
+            d22,
+            d23,
+            d30,
+            d31,
+            d32,
+            d33,
+        )
+    ]
+    res = llvm.inline_asm(
+        llvm.StructType.get_literal([T.i32()] * 16),
+        operands,
+        asm,
+        constraints,
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return tuple(
+        Int32(llvm.extractvalue(T.i32(), res, [i], loc=loc, ip=ip)) for i in range(16)
+    )
+
+
+@dsl_user_op
+def b33_cvt_f32_s32(x: Int32, *, loc=None, ip=None) -> Float32:
+    """Convert signed Int32 accumulator to FP32 via cvt.rn.f32.s32."""
+    return Float32(
+        llvm.inline_asm(
+            T.f32(),
+            [Int32(x).ir_value(loc=loc, ip=ip)],
+            "cvt.rn.f32.s32 $0, $1;",
+            "=f,r",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def b33_shfl_xor_i32(
+    v: Int32, mask: int, *, loc=None, ip=None
+) -> Int32:
+    """Warp butterfly shuffle (lane ^ mask) on signed Int32."""
+    return Int32(
+        llvm.inline_asm(
+            T.i32(),
+            [Int32(v).ir_value(loc=loc, ip=ip)],
+            f"shfl.sync.bfly.b32 $0, $1, {int(mask)}, 0x1f, 0xffffffff;",
+            "=r,r",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def b33_pack_s8x4_rne_f32(
+    v0: Float32,
+    v1: Float32,
+    v2: Float32,
+    v3: Float32,
+    inv_scale: Float32,
+    *,
+    loc=None,
+    ip=None,
+) -> Uint32:
+    """Scale 4 FP32 values by inv_scale, round-to-nearest-even, clamp symmetrically to [-127, 127], pack to u32."""
+    return Uint32(
+        llvm.inline_asm(
+            T.i32(),
+            [
+                Float32(v0).ir_value(loc=loc, ip=ip),
+                Float32(v1).ir_value(loc=loc, ip=ip),
+                Float32(v2).ir_value(loc=loc, ip=ip),
+                Float32(v3).ir_value(loc=loc, ip=ip),
+                Float32(inv_scale).ir_value(loc=loc, ip=ip),
+            ],
+            """
+            {
+                .reg .f32 f0, f1, f2, f3;
+                .reg .s32 i0, i1, i2, i3;
+                .reg .u32 p0, p1;
+                mul.rn.f32 f0, $1, $5;
+                mul.rn.f32 f1, $2, $5;
+                mul.rn.f32 f2, $3, $5;
+                mul.rn.f32 f3, $4, $5;
+                cvt.rni.s32.f32 i0, f0; min.s32 i0, i0, 127; max.s32 i0, i0, -127;
+                cvt.rni.s32.f32 i1, f1; min.s32 i1, i1, 127; max.s32 i1, i1, -127;
+                cvt.rni.s32.f32 i2, f2; min.s32 i2, i2, 127; max.s32 i2, i2, -127;
+                cvt.rni.s32.f32 i3, f3; min.s32 i3, i3, 127; max.s32 i3, i3, -127;
+                prmt.b32 p0, i0, i1, 0x0040;
+                prmt.b32 p1, i2, i3, 0x0040;
+                prmt.b32 $0, p0, p1, 0x5410;
+            }
+            """,
+            "=r,f,f,f,f,f",
+            has_side_effects=False,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@cute.jit
+def bvt33_unpack_n32k64_s8_ni(
+    sl,
+    s_lut: Uint32,
+    ni: cutlass.Constexpr[int],
+    rate: cutlass.Constexpr[int],
+    base_bit: cutlass.Constexpr[int] = 0,
+    lut_entries: cutlass.Constexpr[int] = 4096,
+    rate_s_bits_packed: cutlass.Constexpr[int] = N32K64_DEFAULT_SBITS_PACKED,
+):
+    """Decode row ni (0..3) from N32K64 slice -> (b0, b1) u32 pair of packed int8x4 for s8 MMA/dp4a."""
+    win_bits = n32k64_win_bits(int(rate), int(rate_s_bits_packed))
+    win_mask = (1 << win_bits) - 1
+    p0_idx = int(ni) * 4
+    w0 = _extract_n32k64_win(sl, p0_idx + 0, rate, base_bit, rate_s_bits_packed)
+    w1 = _extract_n32k64_win(sl, p0_idx + 1, rate, base_bit, rate_s_bits_packed)
+    w2 = _extract_n32k64_win(sl, p0_idx + 2, rate, base_bit, rate_s_bits_packed)
+    w3 = _extract_n32k64_win(sl, p0_idx + 3, rate, base_bit, rate_s_bits_packed)
+    eff_entries = int(lut_entries)
+    lb = eff_entries.bit_length() - 1
+    srb = 29 - lb
+    bm = (eff_entries - 1) << 1
+    b0 = b33_hyb_d2_unpack_2pairs_s8(w0, w1, s_lut, win_mask, srb, bm)
+    b1 = b33_hyb_d2_unpack_2pairs_s8(w2, w3, s_lut, win_mask, srb, bm)
+    return b0, b1
+
+
+@cute.jit
+def bvt33_dp4a_n32k64_s8_ni(
+    acc: Int32,
+    sl,
+    s_lut: Uint32,
+    x_lo: Uint32,
+    x_hi: Uint32,
+    ni: cutlass.Constexpr[int],
+    rate: cutlass.Constexpr[int],
+    base_bit: cutlass.Constexpr[int] = 0,
+    lut_entries: cutlass.Constexpr[int] = 4096,
+    rate_s_bits_packed: cutlass.Constexpr[int] = N32K64_DEFAULT_SBITS_PACKED,
+) -> Int32:
+    """Decode 8x int8 weights for row ni (0..3) from N32K64 slice and accumulate 2x dp4a.s32.s32."""
+    b0, b1 = bvt33_unpack_n32k64_s8_ni(
+        sl,
+        s_lut,
+        ni,
+        rate,
+        base_bit,
+        lut_entries,
+        rate_s_bits_packed=rate_s_bits_packed,
+    )
+    acc = b33_dp4a_s32(acc, b0, x_lo)
+    acc = b33_dp4a_s32(acc, b1, x_hi)
+    return acc
