@@ -40,6 +40,7 @@ from b12x.moe._shared.p8.bvt32.ops import (
     b3_ld_nc_f32,
     b3_ld_nc_i32,
     b3_ld_nc_i64,
+    b3_ld_nc_u32,
     b3_ld_nc_u8,
     b3_ld_shared_f32,
     b3_ld_shared_i32,
@@ -77,9 +78,11 @@ from b12x.moe._shared.p8.bvt33.ops import (
     b3_act_up,
     b33_mma_4x_e4m3_sfb125,
     b33_mma_4x_e4m3_sfb127,
-    b33_red_add_f32,
+    b33_red_add_v4_f32,
     b33_st_shared_v2_u32,
     bvt33_extract_ks_pair8k_const,
+    bvt33_halo_n32k64_const,
+    bvt33_ldg_n32k64_raw,
     bvt33_load_codebook_smem_v4_n,
     bvt33_load_raw_const,
     bvt33_load_slice_4x32_const,
@@ -177,6 +180,133 @@ def _p8k_fc1_stage_a_4p(
 
 
 @cute.jit
+def _p8k_fc1_prod_1plane_rate(
+    w1_base_e: Int64,
+    n16_base: Int32,
+    pwarp: Int32,
+    ptid: Int32,
+    lane: Int32,
+    is_m64: Int32,
+    s_a: Uint32,
+    s_sfa: Uint32,
+    s_b_plane: Uint32,
+    s_tok: Uint32,
+    s_pair: Uint32,
+    packed_a_i64: Int64,
+    scale_flat_i64: Int64,
+    l2_policy: Uint64,
+    hidden: cutlass.Constexpr[int],
+    rate: cutlass.Constexpr[int],
+    use_noalloc: cutlass.Constexpr[bool],
+    lut_entries: cutlass.Constexpr[int] = 4096,
+    sign_xor_mode: cutlass.Constexpr[str] = "hash_msb_d2",
+    sb_bytes_override: cutlass.Constexpr[int] = 0,
+    rate_s_bits_packed: cutlass.Constexpr[int] = N32K64_DEFAULT_SBITS_PACKED,
+    exact_n128: cutlass.Constexpr[bool] = False,
+    stage_a: cutlass.Constexpr[bool] = True,
+    n_n32_lim: Int32 = Int32(0),
+):
+    """Single-plane HYB-E4M3 producer for adaptive 8P+4C M64 WsFc1 with k64+1 raw-LDG pipelining."""
+    n_k32 = Int32(hidden // 32)
+    n8_0 = pwarp * Int32(4)
+    sb64_bytes = Int64(
+        int(sb_bytes_override)
+        if int(sb_bytes_override) > 0
+        else N32K64_RATE_SB_BYTES[int(rate)]
+    )
+    k_step = N32K64_RATE_KSTEP[int(rate)]
+    bb_hi = 16 if (k_step & 1) != 0 else 0
+    n_words = N32K64_RATE_SB_BYTES[int(rate)] // 128
+    n32_p = (n16_base >> Int32(1)) + pwarp
+    valid_n = (n32_p < n_n32_lim) if cutlass.const_expr(not exact_n128) else (n32_p >= Int32(0))
+    n_k64 = Int32((hidden + 63) // 64)
+    row_base = (
+        w1_base_e
+        + Int64(n32_p if (cutlass.const_expr(exact_n128) or valid_n) else Int32(0))
+        * Int64(n_k64)
+        * sb64_bytes
+    )
+    # Peel k64=0 raw LDG (evict_first=False: L1::no_allocate, hot experts stay in 96 MiB L2)
+    cur_buf = cute.make_rmem_tensor((n_words,), Uint32)
+    raw0 = bvt33_ldg_n32k64_raw(row_base, lane, rate, l2_policy, use_noalloc, False)
+    for wi in cutlass.range_constexpr(n_words):
+        cur_buf[wi] = raw0[wi]
+
+    k64 = Int32(0)
+    while k64 < n_k64:
+        k32_a = k64 << Int32(1)
+        k32_b = k32_a + Int32(1)
+        raw_cur = tuple(cur_buf[wi] for wi in range(n_words))
+        # Issue k64+1 LDG.E.128 BEFORE bar_sync(3) & unpack -> hides Cold-L2 GDDR7 latency!
+        if k64 + Int32(1) < n_k64:
+            raw_nxt = bvt33_ldg_n32k64_raw(
+                row_base + Int64(k64 + Int32(1)) * sb64_bytes,
+                lane,
+                rate,
+                l2_policy,
+                use_noalloc,
+                False,
+            )
+            for wi in cutlass.range_constexpr(n_words):
+                cur_buf[wi] = raw_nxt[wi]
+        # --- ks = 0 (k32_a, b_stg = 0) ---
+        if k32_a >= Int32(2):
+            b3_bar_sync(3, 384)
+        if cutlass.const_expr(stage_a):
+            if k32_a + Int32(1) < n_k32:
+                _p8k_fc1_stage_a_4p(
+                    s_a, s_sfa, s_tok, packed_a_i64, scale_flat_i64,
+                    ptid, (k32_a + Int32(1)) & Int32(3), k32_a + Int32(1), is_m64, hidden,
+                )
+        b_off0 = Uint32((n8_0 * Int32(32) + lane) << Int32(3))
+        sl_a, sl_b = bvt33_halo_n32k64_const(raw_cur, lane, rate)
+        if cutlass.const_expr(exact_n128) or valid_n:
+            for ni in cutlass.range_constexpr(4):
+                p0, p1 = bvt33_unpack_n32k64_qmma_ni(
+                    sl_a, s_pair, ni, rate, 0, lut_entries, sign_xor_mode,
+                    rate_s_bits_packed=rate_s_bits_packed,
+                )
+                b33_st_shared_v2_u32(s_b_plane + b_off0 + Uint32(ni * 256), p0, p1)
+        else:
+            for ni in cutlass.range_constexpr(4):
+                b33_st_shared_v2_u32(s_b_plane + b_off0 + Uint32(ni * 256), Uint32(0), Uint32(0))
+        if cutlass.const_expr(stage_a):
+            if k32_a + Int32(1) < n_k32:
+                b3_cp_async_wait(1)
+            else:
+                b3_cp_async_wait(0)
+        b3_bar_arrive(1, 384)
+        # --- ks = 1 (k32_b, b_stg = 1) ---
+        if k32_b < n_k32:
+            if k32_b >= Int32(2):
+                b3_bar_sync(4, 384)
+            if cutlass.const_expr(stage_a):
+                if k32_b + Int32(1) < n_k32:
+                    _p8k_fc1_stage_a_4p(
+                        s_a, s_sfa, s_tok, packed_a_i64, scale_flat_i64,
+                        ptid, (k32_b + Int32(1)) & Int32(3), k32_b + Int32(1), is_m64, hidden,
+                    )
+            b_off1 = Uint32(4096) + Uint32((n8_0 * Int32(32) + lane) << Int32(3))
+            if cutlass.const_expr(exact_n128) or valid_n:
+                for ni in cutlass.range_constexpr(4):
+                    p0, p1 = bvt33_unpack_n32k64_qmma_ni(
+                        sl_b, s_pair, ni, rate, bb_hi, lut_entries, sign_xor_mode,
+                        rate_s_bits_packed=rate_s_bits_packed,
+                    )
+                    b33_st_shared_v2_u32(s_b_plane + b_off1 + Uint32(ni * 256), p0, p1)
+            else:
+                for ni in cutlass.range_constexpr(4):
+                    b33_st_shared_v2_u32(s_b_plane + b_off1 + Uint32(ni * 256), Uint32(0), Uint32(0))
+            if cutlass.const_expr(stage_a):
+                if k32_b + Int32(1) < n_k32:
+                    b3_cp_async_wait(1)
+                else:
+                    b3_cp_async_wait(0)
+            b3_bar_arrive(2, 384)
+        k64 = k64 + Int32(1)
+
+
+@cute.jit
 def _p8k_fc1_prod_loop_rate(
     w1_base_e: Int64,
     n16_g_base: Int32,
@@ -203,6 +333,7 @@ def _p8k_fc1_prod_loop_rate(
     sb_bytes_override: cutlass.Constexpr[int] = 0,
     tile_layout: cutlass.Constexpr[str] = "n16k128",
     rate_s_bits_packed: cutlass.Constexpr[int] = N32K64_DEFAULT_SBITS_PACKED,
+    exact_n128: cutlass.Constexpr[bool] = False,
 ):
     n_k32 = Int32(hidden // 32)
     n8_0 = pwarp * Int32(4)
@@ -214,21 +345,128 @@ def _p8k_fc1_prod_loop_rate(
         )
         k_step = N32K64_RATE_KSTEP[int(rate)]
         bb_hi = 16 if (k_step & 1) != 0 else 0
+        n_words = N32K64_RATE_SB_BYTES[int(rate)] // 128
         n32_g = (n16_g_base >> Int32(1)) + pwarp
         n32_u = (n16_u_base >> Int32(1)) + pwarp
         n_n32_lim = (n16_u_base - n16_g_base) >> Int32(1)
         valid_n = (n32_g < n_n32_lim) if cutlass.const_expr(gated) else (n32_g >= Int32(0))
         n_k64 = Int32((hidden + 63) // 64)
+        if cutlass.const_expr(str(sign_xor_mode) != "pair_msb_swap"):
+            row_g = (
+                w1_base_e
+                + Int64(n32_g if (cutlass.const_expr(exact_n128) or valid_n) else Int32(0))
+                * Int64(n_k64)
+                * sb64_bytes
+            )
+            row_u = (
+                w1_base_e
+                + Int64(n32_u if (cutlass.const_expr(exact_n128) or valid_n) else Int32(0))
+                * Int64(n_k64)
+                * sb64_bytes
+            )
+            # Peel k64=0 raw LDGs (evict_first=False: L1::no_allocate, hot experts stay in 96 MiB L2)
+            cur_g = cute.make_rmem_tensor((n_words,), Uint32)
+            cur_u = cute.make_rmem_tensor((n_words,), Uint32)
+            raw_g0 = bvt33_ldg_n32k64_raw(row_g, lane, rate, l2_policy, use_noalloc, False)
+            for wi in cutlass.range_constexpr(n_words):
+                cur_g[wi] = raw_g0[wi]
+            if cutlass.const_expr(gated):
+                raw_u0 = bvt33_ldg_n32k64_raw(row_u, lane, rate, l2_policy, use_noalloc, False)
+                for wi in cutlass.range_constexpr(n_words):
+                    cur_u[wi] = raw_u0[wi]
+            k64 = Int32(0)
+            while k64 < n_k64:
+                k32_a = k64 << Int32(1)
+                k32_b = k32_a + Int32(1)
+                raw_g = tuple(cur_g[wi] for wi in range(n_words))
+                raw_u = tuple(cur_u[wi] for wi in range(n_words))
+                # Issue k64+1 Gate & Up LDG.E.128 BEFORE bar_sync(3) & unpack -> hides GDDR7 latency!
+                if k64 + Int32(1) < n_k64:
+                    nxt_off = Int64(k64 + Int32(1)) * sb64_bytes
+                    ng = bvt33_ldg_n32k64_raw(row_g + nxt_off, lane, rate, l2_policy, use_noalloc, False)
+                    for wi in cutlass.range_constexpr(n_words):
+                        cur_g[wi] = ng[wi]
+                    if cutlass.const_expr(gated):
+                        nu = bvt33_ldg_n32k64_raw(row_u + nxt_off, lane, rate, l2_policy, use_noalloc, False)
+                        for wi in cutlass.range_constexpr(n_words):
+                            cur_u[wi] = nu[wi]
+                # --- ks = 0 (k32_a, b_stg = 0) ---
+                if k32_a >= Int32(2):
+                    b3_bar_sync(3, 384)
+                if k32_a + Int32(1) < n_k32:
+                    _p8k_fc1_stage_a_4p(
+                        s_a, s_sfa, s_tok, packed_a_i64, scale_flat_i64,
+                        ptid, (k32_a + Int32(1)) & Int32(3), k32_a + Int32(1), is_m64, hidden,
+                    )
+                b_off0 = Uint32((n8_0 * Int32(32) + lane) << Int32(3))
+                slg_a, slg_b = bvt33_halo_n32k64_const(raw_g, lane, rate)
+                if cutlass.const_expr(exact_n128):
+                    for ni in cutlass.range_constexpr(4):
+                        p0, p1 = bvt33_unpack_n32k64_qmma_ni(slg_a, s_pair, ni, rate, 0, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
+                        b33_st_shared_v2_u32(s_bg + b_off0 + Uint32(ni * 256), p0, p1)
+                    if cutlass.const_expr(gated):
+                        slu_a, slu_b = bvt33_halo_n32k64_const(raw_u, lane, rate)
+                        for ni in cutlass.range_constexpr(4):
+                            p0, p1 = bvt33_unpack_n32k64_qmma_ni(slu_a, s_pair, ni, rate, 0, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
+                            b33_st_shared_v2_u32(s_bu + b_off0 + Uint32(ni * 256), p0, p1)
+                else:
+                    if cutlass.const_expr(gated):
+                        slu_a, slu_b = bvt33_halo_n32k64_const(raw_u, lane, rate)
+                    if valid_n:
+                        for ni in cutlass.range_constexpr(4):
+                            p0, p1 = bvt33_unpack_n32k64_qmma_ni(slg_a, s_pair, ni, rate, 0, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
+                            b33_st_shared_v2_u32(s_bg + b_off0 + Uint32(ni * 256), p0, p1)
+                        if cutlass.const_expr(gated):
+                            for ni in cutlass.range_constexpr(4):
+                                p0, p1 = bvt33_unpack_n32k64_qmma_ni(slu_a, s_pair, ni, rate, 0, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
+                                b33_st_shared_v2_u32(s_bu + b_off0 + Uint32(ni * 256), p0, p1)
+                    else:
+                        for ni in cutlass.range_constexpr(4):
+                            b33_st_shared_v2_u32(s_bg + b_off0 + Uint32(ni * 256), Uint32(0), Uint32(0))
+                            if cutlass.const_expr(gated):
+                                b33_st_shared_v2_u32(s_bu + b_off0 + Uint32(ni * 256), Uint32(0), Uint32(0))
+                if k32_a + Int32(1) < n_k32:
+                    b3_cp_async_wait(1)
+                else:
+                    b3_cp_async_wait(0)
+                b3_bar_arrive(1, 384)
+                # --- ks = 1 (k32_b, b_stg = 1) ---
+                if k32_b < n_k32:
+                    if k32_b >= Int32(2):
+                        b3_bar_sync(4, 384)
+                    if k32_b + Int32(1) < n_k32:
+                        _p8k_fc1_stage_a_4p(
+                            s_a, s_sfa, s_tok, packed_a_i64, scale_flat_i64,
+                            ptid, (k32_b + Int32(1)) & Int32(3), k32_b + Int32(1), is_m64, hidden,
+                        )
+                    b_off1 = Uint32(4096) + Uint32((n8_0 * Int32(32) + lane) << Int32(3))
+                    if cutlass.const_expr(exact_n128) or valid_n:
+                        for ni in cutlass.range_constexpr(4):
+                            p0, p1 = bvt33_unpack_n32k64_qmma_ni(slg_b, s_pair, ni, rate, bb_hi, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
+                            b33_st_shared_v2_u32(s_bg + b_off1 + Uint32(ni * 256), p0, p1)
+                        if cutlass.const_expr(gated):
+                            for ni in cutlass.range_constexpr(4):
+                                p0, p1 = bvt33_unpack_n32k64_qmma_ni(slu_b, s_pair, ni, rate, bb_hi, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
+                                b33_st_shared_v2_u32(s_bu + b_off1 + Uint32(ni * 256), p0, p1)
+                    else:
+                        for ni in cutlass.range_constexpr(4):
+                            b33_st_shared_v2_u32(s_bg + b_off1 + Uint32(ni * 256), Uint32(0), Uint32(0))
+                            if cutlass.const_expr(gated):
+                                b33_st_shared_v2_u32(s_bu + b_off1 + Uint32(ni * 256), Uint32(0), Uint32(0))
+                    if k32_b + Int32(1) < n_k32:
+                        b3_cp_async_wait(1)
+                    else:
+                        b3_cp_async_wait(0)
+                    b3_bar_arrive(2, 384)
+                k64 = k64 + Int32(1)
+            return
+        # Vernier (pair_msb_swap) staggered 4P path to preserve 0 B spills on dual2!
         k64 = Int32(0)
         while k64 < n_k64:
             k32_a = k64 << Int32(1)
             k32_b = k32_a + Int32(1)
             sbg = w1_base_e + (Int64(n32_g if valid_n else Int32(0)) * Int64(n_k64) + Int64(k64)) * sb64_bytes
-            slg_a, slg_b = bvt33_load_n32k64_const(sbg, lane, rate, l2_policy, use_noalloc)
-            if cutlass.const_expr(gated and sign_xor_mode != "pair_msb_swap"):
-                sbu = w1_base_e + (Int64(n32_u if valid_n else Int32(0)) * Int64(n_k64) + Int64(k64)) * sb64_bytes
-                slu_a, slu_b = bvt33_load_n32k64_const(sbu, lane, rate, l2_policy, use_noalloc)
-            # --- ks = 0 (k32_a, b_stg = 0) ---
+            slg_a, slg_b = bvt33_load_n32k64_const(sbg, lane, rate, l2_policy, use_noalloc, False)
             if k32_a >= Int32(2):
                 b3_bar_sync(3, 384)
             if k32_a + Int32(1) < n_k32:
@@ -241,19 +479,12 @@ def _p8k_fc1_prod_loop_rate(
                 for ni in cutlass.range_constexpr(4):
                     p0, p1 = bvt33_unpack_n32k64_qmma_ni(slg_a, s_pair, ni, rate, 0, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
                     b33_st_shared_v2_u32(s_bg + b_off0 + Uint32(ni * 256), p0, p1)
-                if cutlass.const_expr(gated and sign_xor_mode != "pair_msb_swap"):
-                    for ni in cutlass.range_constexpr(4):
-                        p0, p1 = bvt33_unpack_n32k64_qmma_ni(slu_a, s_pair, ni, rate, 0, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
-                        b33_st_shared_v2_u32(s_bu + b_off0 + Uint32(ni * 256), p0, p1)
             else:
                 for ni in cutlass.range_constexpr(4):
                     b33_st_shared_v2_u32(s_bg + b_off0 + Uint32(ni * 256), Uint32(0), Uint32(0))
-                    if cutlass.const_expr(gated and sign_xor_mode != "pair_msb_swap"):
-                        b33_st_shared_v2_u32(s_bu + b_off0 + Uint32(ni * 256), Uint32(0), Uint32(0))
-            if cutlass.const_expr(gated and sign_xor_mode == "pair_msb_swap"):
-                # Stagger up-slice load after gate_a unpack to eliminate ws_fc1 Vernier spills.
+            if cutlass.const_expr(gated):
                 sbu = w1_base_e + (Int64(n32_u if valid_n else Int32(0)) * Int64(n_k64) + Int64(k64)) * sb64_bytes
-                slu_a, slu_b = bvt33_load_n32k64_const(sbu, lane, rate, l2_policy, use_noalloc)
+                slu_a, slu_b = bvt33_load_n32k64_const(sbu, lane, rate, l2_policy, use_noalloc, False)
                 if valid_n:
                     for ni in cutlass.range_constexpr(4):
                         p0, p1 = bvt33_unpack_n32k64_qmma_ni(slu_a, s_pair, ni, rate, 0, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
@@ -266,7 +497,6 @@ def _p8k_fc1_prod_loop_rate(
             else:
                 b3_cp_async_wait(0)
             b3_bar_arrive(1, 384)
-            # --- ks = 1 (k32_b, b_stg = 1) ---
             if k32_b < n_k32:
                 if k32_b >= Int32(2):
                     b3_bar_sync(4, 384)
@@ -673,27 +903,39 @@ class Bvt33WsFc1M128SiluKernel:
             )
         warp = tid >> Int32(5)
         lane = tid & Int32(31)
-        g_id = lane >> Int32(2)
-        t_id = lane & Int32(3)
-        ld_r_loc = lane & Int32(15)
-        ld_c_hi = lane >> Int32(4)
-        l2_policy = create_l2_evict_first_policy()
+        l2_policy = (
+            Uint64(0)
+            if cutlass.const_expr(str(self.tile_layout) == "hyb_n32k64")
+            else create_l2_evict_first_policy()
+        )
 
-        meta_i64 = Int64(d_meta_ptr.toint())
         if tid == Int32(0):
             b3_st_shared_i32(
-                s_meta + Uint32(24), b3_ld_nc_i32(meta_i64) * Int32((self.inter + 127) // 128)
+                s_meta + Uint32(24),
+                b3_ld_nc_i32(Int64(d_meta_ptr.toint())) * Int32((self.inter + 127) // 128),
             )
         cute.arch.sync_threads()
 
         n_k32 = Int32(self.hidden // 32)
-        packed_a_i64 = Int64(packed_a_ptr.toint())
-        scale_flat_i64 = Int64(scale_flat_ptr.toint())
+        exact_n128_fc1 = (self.inter % 128) == 0
+        use_8p4c_m64 = (
+            self.gated
+            and str(self.tile_layout) == "hyb_n32k64"
+            and str(self.sign_xor_mode) != "pair_msb_swap"
+        )
+        allow_dual2 = (
+            str(self.sign_xor_mode) == "hyb_octant_dual2"
+            or (
+                str(self.tile_layout) in ("hyb_4x32", "hyb_n32k64")
+                and str(self.sign_xor_mode) == "pair_msb_swap"
+                and int(self.lut_entries) >= 4096
+            )
+        )
 
         keep_going = Int32(1)
         while keep_going != Int32(0):
             if tid == Int32(0):
-                tk = b3_atomic_add_global_i32(meta_i64 + Int64(4), Int32(1))
+                tk = b3_atomic_add_global_i32(Int64(d_meta_ptr.toint()) + Int64(4), Int32(1))
                 b3_st_shared_i32(s_meta + Uint32(0), tk)
                 if tk < b3_ld_shared_i32(s_meta + Uint32(24)):
                     nn = Int32((self.inter + 127) // 128)
@@ -731,9 +973,6 @@ class Bvt33WsFc1M128SiluKernel:
             else:
                 t_off_m = b3_ld_shared_i32(s_meta + Uint32(4))
                 t_cnt_m = b3_ld_shared_i32(s_meta + Uint32(8))
-                n128_m = b3_ld_shared_i32(s_meta + Uint32(12))
-                eid_m = b3_ld_shared_i32(s_meta + Uint32(16))
-                rate_m = b3_ld_shared_i32(s_meta + Uint32(20))
                 is_m64 = Int32(1) if t_cnt_m <= Int32(64) else Int32(0)
                 if tid < Int32(128):
                     tk = (
@@ -746,338 +985,98 @@ class Bvt33WsFc1M128SiluKernel:
                     )
                     b3_st_shared_i32(s_tok + Uint32(tid << Int32(2)), tk)
                 if cutlass.const_expr(self.per_rate_lut):
-                    if rate_m != loaded_rate:
+                    rate_l = b3_ld_shared_i32(s_meta + Uint32(20))
+                    if rate_l != loaded_rate:
                         bvt33_load_codebook_smem_v4_n(
-                            s_pair, lut_ptr, rate_m, tid, 384, self.lut_entries
+                            s_pair, lut_ptr, rate_l, tid, 384, self.lut_entries
                         )
-                        loaded_rate = rate_m
+                        loaded_rate = rate_l
                 cute.arch.sync_threads()
 
-                if warp >= Int32(8):
-                    ptid = tid - Int32(256)
-                    pwarp = warp - Int32(8)
-                    w1_base_e = Int64(w1_codes_ptr.toint()) + b3_ld_shared_i64(s_eoff)
-                    n16_g_base = n128_m * Int32(8)
-                    n16_u_base = Int32(self.inter // 16) + n16_g_base
-                    _p8k_fc1_stage_a_4p(
-                        s_a,
-                        s_sfa,
-                        s_tok,
-                        packed_a_i64,
-                        scale_flat_i64,
-                        ptid,
-                        Int32(0),
-                        Int32(0),
-                        is_m64,
-                        self.hidden,
-                    )
-                    if rate_m == Int32(0):
-                        _p8k_fc1_prod_loop_rate(
-                            w1_base_e,
-                            n16_g_base,
-                            n16_u_base,
-                            pwarp,
-                            ptid,
-                            lane,
-                            is_m64,
-                            s_a,
-                            s_sfa,
-                            s_bg,
-                            s_bu,
-                            s_tok,
-                            s_pair,
-                            packed_a_i64,
-                            scale_flat_i64,
-                            l2_policy,
-                            self.hidden,
-                            0,
-                            self.use_noalloc,
-                            self.lut_entries,
-                            self.sign_xor_mode,
-                            self.gated,
-                        0, self.tile_layout,
-                            rate_s_bits_packed=self.rate_s_bits_packed,
-                        )
-                    elif rate_m == Int32(1):
-                        _p8k_fc1_prod_loop_rate(
-                            w1_base_e,
-                            n16_g_base,
-                            n16_u_base,
-                            pwarp,
-                            ptid,
-                            lane,
-                            is_m64,
-                            s_a,
-                            s_sfa,
-                            s_bg,
-                            s_bu,
-                            s_tok,
-                            s_pair,
-                            packed_a_i64,
-                            scale_flat_i64,
-                            l2_policy,
-                            self.hidden,
-                            1,
-                            self.use_noalloc,
-                            self.lut_entries,
-                            self.sign_xor_mode,
-                            self.gated,
-                        0, self.tile_layout,
-                            rate_s_bits_packed=self.rate_s_bits_packed,
-                        )
-                    elif rate_m == Int32(3):
-                        _p8k_fc1_prod_loop_rate(
-                            w1_base_e,
-                            n16_g_base,
-                            n16_u_base,
-                            pwarp,
-                            ptid,
-                            lane,
-                            is_m64,
-                            s_a,
-                            s_sfa,
-                            s_bg,
-                            s_bu,
-                            s_tok,
-                            s_pair,
-                            packed_a_i64,
-                            scale_flat_i64,
-                            l2_policy,
-                            self.hidden,
-                            3,
-                            self.use_noalloc,
-                            self.lut_entries,
-                            self.sign_xor_mode,
-                            self.gated,
-                        0, self.tile_layout,
-                            rate_s_bits_packed=self.rate_s_bits_packed,
-                        )
-                    elif rate_m == Int32(5):
-                        _p8k_fc1_prod_loop_rate(
-                            w1_base_e,
-                            n16_g_base,
-                            n16_u_base,
-                            pwarp,
-                            ptid,
-                            lane,
-                            is_m64,
-                            s_a,
-                            s_sfa,
-                            s_bg,
-                            s_bu,
-                            s_tok,
-                            s_pair,
-                            packed_a_i64,
-                            scale_flat_i64,
-                            l2_policy,
-                            self.hidden,
-                            5,
-                            self.use_noalloc,
-                            self.lut_entries,
-                            self.sign_xor_mode,
-                            self.gated,
-                        0, self.tile_layout,
-                            rate_s_bits_packed=self.rate_s_bits_packed,
-                        )
-                    elif rate_m == Int32(6):
-                        _p8k_fc1_prod_loop_rate(
-                            w1_base_e,
-                            n16_g_base,
-                            n16_u_base,
-                            pwarp,
-                            ptid,
-                            lane,
-                            is_m64,
-                            s_a,
-                            s_sfa,
-                            s_bg,
-                            s_bu,
-                            s_tok,
-                            s_pair,
-                            packed_a_i64,
-                            scale_flat_i64,
-                            l2_policy,
-                            self.hidden,
-                            6,
-                            self.use_noalloc,
-                            self.lut_entries,
-                            self.sign_xor_mode,
-                            self.gated,
-                        0, self.tile_layout,
-                            rate_s_bits_packed=self.rate_s_bits_packed,
-                        )
-                    elif rate_m == Int32(7):
-                        _p8k_fc1_prod_loop_rate(
-                            w1_base_e, n16_g_base, n16_u_base, pwarp, ptid, lane, is_m64,
-                            s_a, s_sfa, s_bg, s_bu, s_tok, s_pair, packed_a_i64, scale_flat_i64,
-                            l2_policy, self.hidden, 7, self.use_noalloc, self.lut_entries,
-                            self.sign_xor_mode, self.gated, 0, self.tile_layout,
-                            rate_s_bits_packed=self.rate_s_bits_packed,
-                        )
-                    else:
-                        if cutlass.const_expr((str(self.sign_xor_mode) == "hyb_octant_dual2" or (str(self.tile_layout) in ("hyb_4x32", "hyb_n32k64") and str(self.sign_xor_mode) == "pair_msb_swap" and int(self.lut_entries) >= 4096))):
-                            s_lut_lo = s_pair + Uint32(self.lut_entries)
-                            if rate_m == Int32(8):
-                                _p8k_fc1_prod_loop_rate(
-                                    w1_base_e, n16_g_base, n16_u_base, pwarp, ptid, lane, is_m64,
-                                    s_a, s_sfa, s_bg, s_bu, s_tok, s_pair, packed_a_i64, scale_flat_i64,
-                                    l2_policy, self.hidden, 3, self.use_noalloc, self.lut_entries,
-                                    self.sign_xor_mode, self.gated, 640 if str(self.tile_layout) == "hyb_4x32" else 1280, self.tile_layout,
-                                    rate_s_bits_packed=self.rate_s_bits_packed,
-                                )
-                                b3_bar_sync(5, 384)
-                                _p8k_fc1_stage_a_4p(
-                                    s_a, s_sfa, s_tok, packed_a_i64, scale_flat_i64,
-                                    ptid, Int32(0), Int32(0), is_m64, self.hidden,
-                                )
-                                _p8k_fc1_prod_loop_rate(
-                                    w1_base_e + Int64(320 if str(self.tile_layout) == "hyb_4x32" else 640), n16_g_base, n16_u_base, pwarp, ptid, lane, is_m64,
-                                    s_a, s_sfa, s_bg, s_bu, s_tok, s_lut_lo, packed_a_i64, scale_flat_i64,
-                                    l2_policy, self.hidden, 3, self.use_noalloc, self.lut_entries,
-                                    self.sign_xor_mode, self.gated, 640 if str(self.tile_layout) == "hyb_4x32" else 1280, self.tile_layout,
-                                    rate_s_bits_packed=self.rate_s_bits_packed,
-                                )
+                if cutlass.const_expr(use_8p4c_m64) and is_m64 != Int32(0):
+                    # Adaptive 8P+4C on M64 tiles (doubles producer LDG+unpack BW, 0 extra regs, 0 extra SMEM!):
+                    #   warp 4..7  = Gate producers + s_a/s_sfa stagers
+                    #   warp 8..11 = Up producers
+                    #   warp 0..3  = Gate+Up consumers (g_acc[64] + u_acc[64]) -> fused act_gated into s_a[0..63]
+                    if warp >= Int32(4):
+                        n128_p = b3_ld_shared_i32(s_meta + Uint32(12))
+                        rate_p = b3_ld_shared_i32(s_meta + Uint32(20))
+                        w1_base_e = Int64(w1_codes_ptr.toint()) + b3_ld_shared_i64(s_eoff)
+                        packed_a_i64 = Int64(packed_a_ptr.toint())
+                        scale_flat_i64 = Int64(scale_flat_ptr.toint())
+                        if warp < Int32(8):
+                            ptid = tid - Int32(128)
+                            pwarp = warp - Int32(4)
+                            n16_g_base = n128_p * Int32(8)
+                            n_n32_lim = Int32(self.inter // 32)
+                            _p8k_fc1_stage_a_4p(
+                                s_a, s_sfa, s_tok, packed_a_i64, scale_flat_i64,
+                                ptid, Int32(0), Int32(0), is_m64, self.hidden,
+                            )
+                            if rate_p == Int32(0):
+                                _p8k_fc1_prod_1plane_rate(w1_base_e, n16_g_base, pwarp, ptid, lane, is_m64, s_a, s_sfa, s_bg, s_tok, s_pair, packed_a_i64, scale_flat_i64, l2_policy, self.hidden, 0, self.use_noalloc, self.lut_entries, self.sign_xor_mode, 0, rate_s_bits_packed=self.rate_s_bits_packed, exact_n128=exact_n128_fc1, stage_a=True, n_n32_lim=n_n32_lim)
+                            elif rate_p == Int32(1):
+                                _p8k_fc1_prod_1plane_rate(w1_base_e, n16_g_base, pwarp, ptid, lane, is_m64, s_a, s_sfa, s_bg, s_tok, s_pair, packed_a_i64, scale_flat_i64, l2_policy, self.hidden, 1, self.use_noalloc, self.lut_entries, self.sign_xor_mode, 0, rate_s_bits_packed=self.rate_s_bits_packed, exact_n128=exact_n128_fc1, stage_a=True, n_n32_lim=n_n32_lim)
+                            elif rate_p == Int32(3):
+                                _p8k_fc1_prod_1plane_rate(w1_base_e, n16_g_base, pwarp, ptid, lane, is_m64, s_a, s_sfa, s_bg, s_tok, s_pair, packed_a_i64, scale_flat_i64, l2_policy, self.hidden, 3, self.use_noalloc, self.lut_entries, self.sign_xor_mode, 0, rate_s_bits_packed=self.rate_s_bits_packed, exact_n128=exact_n128_fc1, stage_a=True, n_n32_lim=n_n32_lim)
+                            elif rate_p == Int32(5):
+                                _p8k_fc1_prod_1plane_rate(w1_base_e, n16_g_base, pwarp, ptid, lane, is_m64, s_a, s_sfa, s_bg, s_tok, s_pair, packed_a_i64, scale_flat_i64, l2_policy, self.hidden, 5, self.use_noalloc, self.lut_entries, self.sign_xor_mode, 0, rate_s_bits_packed=self.rate_s_bits_packed, exact_n128=exact_n128_fc1, stage_a=True, n_n32_lim=n_n32_lim)
+                            elif rate_p == Int32(6):
+                                _p8k_fc1_prod_1plane_rate(w1_base_e, n16_g_base, pwarp, ptid, lane, is_m64, s_a, s_sfa, s_bg, s_tok, s_pair, packed_a_i64, scale_flat_i64, l2_policy, self.hidden, 6, self.use_noalloc, self.lut_entries, self.sign_xor_mode, 0, rate_s_bits_packed=self.rate_s_bits_packed, exact_n128=exact_n128_fc1, stage_a=True, n_n32_lim=n_n32_lim)
+                            elif rate_p == Int32(7):
+                                _p8k_fc1_prod_1plane_rate(w1_base_e, n16_g_base, pwarp, ptid, lane, is_m64, s_a, s_sfa, s_bg, s_tok, s_pair, packed_a_i64, scale_flat_i64, l2_policy, self.hidden, 7, self.use_noalloc, self.lut_entries, self.sign_xor_mode, 0, rate_s_bits_packed=self.rate_s_bits_packed, exact_n128=exact_n128_fc1, stage_a=True, n_n32_lim=n_n32_lim)
                             else:
-                                _p8k_fc1_prod_loop_rate(
-                                    w1_base_e, n16_g_base, n16_u_base, pwarp, ptid, lane, is_m64,
-                                    s_a, s_sfa, s_bg, s_bu, s_tok, s_pair, packed_a_i64, scale_flat_i64,
-                                    l2_policy, self.hidden, 3, self.use_noalloc, self.lut_entries,
-                                    self.sign_xor_mode, self.gated, 576 if str(self.tile_layout) == "hyb_4x32" else 1152, self.tile_layout,
-                                    rate_s_bits_packed=self.rate_s_bits_packed,
-                                )
-                                b3_bar_sync(5, 384)
-                                _p8k_fc1_stage_a_4p(
-                                    s_a, s_sfa, s_tok, packed_a_i64, scale_flat_i64,
-                                    ptid, Int32(0), Int32(0), is_m64, self.hidden,
-                                )
-                                _p8k_fc1_prod_loop_rate(
-                                    w1_base_e + Int64(320 if str(self.tile_layout) == "hyb_4x32" else 640), n16_g_base, n16_u_base, pwarp, ptid, lane, is_m64,
-                                    s_a, s_sfa, s_bg, s_bu, s_tok, s_lut_lo, packed_a_i64, scale_flat_i64,
-                                    l2_policy, self.hidden, 1, self.use_noalloc, self.lut_entries,
-                                    self.sign_xor_mode, self.gated, 576 if str(self.tile_layout) == "hyb_4x32" else 1152, self.tile_layout,
-                                    rate_s_bits_packed=self.rate_s_bits_packed,
-                                )
-                    b3_bar_arrive(5, 384)
-                else:
-                    m_grp = warp >> Int32(2)
-                    n_grp = warp & Int32(3)
-                    m_base = Int32(0) if is_m64 != Int32(0) else (m_grp * Int32(64))
-                    n8_base = n_grp * Int32(4)
-                    sfa_off = g_id + ((lane & Int32(1)) << Int32(3))
-                    g_acc = cute.make_rmem_tensor((64,), Float32)
-                    u_acc = cute.make_rmem_tensor((64,), Float32)
-                    for ii in cutlass.range_constexpr(64):
-                        g_acc[ii] = Float32(0.0)
-                        u_acc[ii] = Float32(0.0)
-
-                    rsg_base = Int64(w1_scales_ptr.toint()) + (
-                        Int64(eid_m) * Int64(2 * self.inter if cutlass.const_expr(self.gated) else self.inter) + Int64(n128_m << Int32(7))
-                    ) * Int64(2)
-                    rsu_base = rsg_base + Int64(self.inter * 2)
-
-                    if cutlass.const_expr(self.gated) and is_m64 != Int32(0):
-                        s_b_my = s_bg if (m_grp == Int32(0) or not cutlass.const_expr(self.gated)) else s_bu
-                        k32 = Int32(0)
-                        while k32 < n_k32:
-                            b_stg = k32 & Int32(1)
-                            a_cur = k32 & Int32(3)
-                            if b_stg == Int32(0):
-                                b3_bar_sync(1, 384)
+                                if cutlass.const_expr(allow_dual2):
+                                    s_lut_lo = s_pair + Uint32(self.lut_entries)
+                                    if rate_p == Int32(8):
+                                        _p8k_fc1_prod_1plane_rate(w1_base_e, n16_g_base, pwarp, ptid, lane, is_m64, s_a, s_sfa, s_bg, s_tok, s_pair, packed_a_i64, scale_flat_i64, l2_policy, self.hidden, 3, self.use_noalloc, self.lut_entries, self.sign_xor_mode, 1280, rate_s_bits_packed=self.rate_s_bits_packed, exact_n128=exact_n128_fc1, stage_a=True, n_n32_lim=n_n32_lim)
+                                        b3_bar_sync(5, 384)
+                                        _p8k_fc1_stage_a_4p(s_a, s_sfa, s_tok, packed_a_i64, scale_flat_i64, ptid, Int32(0), Int32(0), is_m64, self.hidden)
+                                        _p8k_fc1_prod_1plane_rate(w1_base_e + Int64(640), n16_g_base, pwarp, ptid, lane, is_m64, s_a, s_sfa, s_bg, s_tok, s_lut_lo, packed_a_i64, scale_flat_i64, l2_policy, self.hidden, 3, self.use_noalloc, self.lut_entries, self.sign_xor_mode, 1280, rate_s_bits_packed=self.rate_s_bits_packed, exact_n128=exact_n128_fc1, stage_a=True, n_n32_lim=n_n32_lim)
+                                    else:
+                                        _p8k_fc1_prod_1plane_rate(w1_base_e, n16_g_base, pwarp, ptid, lane, is_m64, s_a, s_sfa, s_bg, s_tok, s_pair, packed_a_i64, scale_flat_i64, l2_policy, self.hidden, 3, self.use_noalloc, self.lut_entries, self.sign_xor_mode, 1152, rate_s_bits_packed=self.rate_s_bits_packed, exact_n128=exact_n128_fc1, stage_a=True, n_n32_lim=n_n32_lim)
+                                        b3_bar_sync(5, 384)
+                                        _p8k_fc1_stage_a_4p(s_a, s_sfa, s_tok, packed_a_i64, scale_flat_i64, ptid, Int32(0), Int32(0), is_m64, self.hidden)
+                                        _p8k_fc1_prod_1plane_rate(w1_base_e + Int64(640), n16_g_base, pwarp, ptid, lane, is_m64, s_a, s_sfa, s_bg, s_tok, s_lut_lo, packed_a_i64, scale_flat_i64, l2_policy, self.hidden, 1, self.use_noalloc, self.lut_entries, self.sign_xor_mode, 1152, rate_s_bits_packed=self.rate_s_bits_packed, exact_n128=exact_n128_fc1, stage_a=True, n_n32_lim=n_n32_lim)
+                        else:
+                            ptid = tid - Int32(256)
+                            pwarp = warp - Int32(8)
+                            n16_u_base = Int32(self.inter // 16) + n128_p * Int32(8)
+                            n_n32_u_lim = Int32((2 * self.inter) // 32)
+                            if rate_p == Int32(0):
+                                _p8k_fc1_prod_1plane_rate(w1_base_e, n16_u_base, pwarp, ptid, lane, is_m64, s_a, s_sfa, s_bu, s_tok, s_pair, packed_a_i64, scale_flat_i64, l2_policy, self.hidden, 0, self.use_noalloc, self.lut_entries, self.sign_xor_mode, 0, rate_s_bits_packed=self.rate_s_bits_packed, exact_n128=exact_n128_fc1, stage_a=False, n_n32_lim=n_n32_u_lim)
+                            elif rate_p == Int32(1):
+                                _p8k_fc1_prod_1plane_rate(w1_base_e, n16_u_base, pwarp, ptid, lane, is_m64, s_a, s_sfa, s_bu, s_tok, s_pair, packed_a_i64, scale_flat_i64, l2_policy, self.hidden, 1, self.use_noalloc, self.lut_entries, self.sign_xor_mode, 0, rate_s_bits_packed=self.rate_s_bits_packed, exact_n128=exact_n128_fc1, stage_a=False, n_n32_lim=n_n32_u_lim)
+                            elif rate_p == Int32(3):
+                                _p8k_fc1_prod_1plane_rate(w1_base_e, n16_u_base, pwarp, ptid, lane, is_m64, s_a, s_sfa, s_bu, s_tok, s_pair, packed_a_i64, scale_flat_i64, l2_policy, self.hidden, 3, self.use_noalloc, self.lut_entries, self.sign_xor_mode, 0, rate_s_bits_packed=self.rate_s_bits_packed, exact_n128=exact_n128_fc1, stage_a=False, n_n32_lim=n_n32_u_lim)
+                            elif rate_p == Int32(5):
+                                _p8k_fc1_prod_1plane_rate(w1_base_e, n16_u_base, pwarp, ptid, lane, is_m64, s_a, s_sfa, s_bu, s_tok, s_pair, packed_a_i64, scale_flat_i64, l2_policy, self.hidden, 5, self.use_noalloc, self.lut_entries, self.sign_xor_mode, 0, rate_s_bits_packed=self.rate_s_bits_packed, exact_n128=exact_n128_fc1, stage_a=False, n_n32_lim=n_n32_u_lim)
+                            elif rate_p == Int32(6):
+                                _p8k_fc1_prod_1plane_rate(w1_base_e, n16_u_base, pwarp, ptid, lane, is_m64, s_a, s_sfa, s_bu, s_tok, s_pair, packed_a_i64, scale_flat_i64, l2_policy, self.hidden, 6, self.use_noalloc, self.lut_entries, self.sign_xor_mode, 0, rate_s_bits_packed=self.rate_s_bits_packed, exact_n128=exact_n128_fc1, stage_a=False, n_n32_lim=n_n32_u_lim)
+                            elif rate_p == Int32(7):
+                                _p8k_fc1_prod_1plane_rate(w1_base_e, n16_u_base, pwarp, ptid, lane, is_m64, s_a, s_sfa, s_bu, s_tok, s_pair, packed_a_i64, scale_flat_i64, l2_policy, self.hidden, 7, self.use_noalloc, self.lut_entries, self.sign_xor_mode, 0, rate_s_bits_packed=self.rate_s_bits_packed, exact_n128=exact_n128_fc1, stage_a=False, n_n32_lim=n_n32_u_lim)
                             else:
-                                b3_bar_sync(2, 384)
-                            if cutlass.const_expr(self.gated) or m_grp == Int32(0):
-                                _p8k_fc1_cons_k32_4m(
-                                    g_acc,
-                                    s_a,
-                                    s_sfa,
-                                    s_b_my,
-                                    a_cur,
-                                    b_stg,
-                                    Int32(0),
-                                    n8_base,
-                                    lane,
-                                    ld_r_loc,
-                                    ld_c_hi,
-                                    sfa_off,
-                                )
-                            if k32 + Int32(2) < n_k32:
-                                if b_stg == Int32(0):
-                                    b3_bar_arrive(3, 384)
-                                else:
-                                    b3_bar_arrive(4, 384)
-                            k32 = k32 + Int32(1)
-                        if cutlass.const_expr((str(self.sign_xor_mode) == "hyb_octant_dual2" or (str(self.tile_layout) in ("hyb_4x32", "hyb_n32k64") and str(self.sign_xor_mode) == "pair_msb_swap" and int(self.lut_entries) >= 4096))):
-                            if rate_m == Int32(8) or rate_m == Int32(12):
-                                b3_bar_sync(5, 384)
-                                k32 = Int32(0)
-                                while k32 < n_k32:
-                                    b_stg = k32 & Int32(1)
-                                    a_cur = k32 & Int32(3)
-                                    if b_stg == Int32(0):
-                                        b3_bar_sync(1, 384)
+                                if cutlass.const_expr(allow_dual2):
+                                    s_lut_lo = s_pair + Uint32(self.lut_entries)
+                                    if rate_p == Int32(8):
+                                        _p8k_fc1_prod_1plane_rate(w1_base_e, n16_u_base, pwarp, ptid, lane, is_m64, s_a, s_sfa, s_bu, s_tok, s_pair, packed_a_i64, scale_flat_i64, l2_policy, self.hidden, 3, self.use_noalloc, self.lut_entries, self.sign_xor_mode, 1280, rate_s_bits_packed=self.rate_s_bits_packed, exact_n128=exact_n128_fc1, stage_a=False, n_n32_lim=n_n32_u_lim)
+                                        b3_bar_sync(5, 384)
+                                        _p8k_fc1_prod_1plane_rate(w1_base_e + Int64(640), n16_u_base, pwarp, ptid, lane, is_m64, s_a, s_sfa, s_bu, s_tok, s_lut_lo, packed_a_i64, scale_flat_i64, l2_policy, self.hidden, 3, self.use_noalloc, self.lut_entries, self.sign_xor_mode, 1280, rate_s_bits_packed=self.rate_s_bits_packed, exact_n128=exact_n128_fc1, stage_a=False, n_n32_lim=n_n32_u_lim)
                                     else:
-                                        b3_bar_sync(2, 384)
-                                    if cutlass.const_expr(self.gated) or m_grp == Int32(0):
-                                        _p8k_fc1_cons_k32_4m(
-                                            g_acc, s_a, s_sfa, s_b_my, a_cur, b_stg,
-                                            Int32(0), n8_base, lane, ld_r_loc, ld_c_hi, sfa_off, 125,
-                                        )
-                                    if k32 + Int32(2) < n_k32:
-                                        if b_stg == Int32(0):
-                                            b3_bar_arrive(3, 384)
-                                        else:
-                                            b3_bar_arrive(4, 384)
-                                    k32 = k32 + Int32(1)
-                        b3_bar_sync(5, 384)
-                        c_base = n_grp * Int32(32) + t_id * Int32(2)
-                        row_off = m_grp * Int32(64)
-                        if cutlass.const_expr(self.gated) or m_grp == Int32(0):
-                            my_rs_base = rsg_base if (m_grp == Int32(0) or not cutlass.const_expr(self.gated)) else rsu_base
-                            rs0 = cute.make_rmem_tensor((4,), Float32)
-                            rs1 = cute.make_rmem_tensor((4,), Float32)
-                            for ni in cutlass.range_constexpr(4):
-                                c = c_base + Int32(ni * 8)
-                                rs0[ni] = b3_ld_nc_f16_as_f32(
-                                    my_rs_base + Int64(c) * Int64(2)
-                                )
-                                rs1[ni] = b3_ld_nc_f16_as_f32(
-                                    my_rs_base + Int64(c + Int32(1)) * Int64(2)
-                                )
-                            for mi in cutlass.range_constexpr(4):
-                                r0 = row_off + Int32(mi * 16) + g_id
-                                r1 = r0 + Int32(8)
-                                for ni in cutlass.range_constexpr(4):
-                                    c = c_base + Int32(ni * 8)
-                                    o = mi * 16 + ni * 4
-                                    v0 = g_acc[o + 0] * rs0[ni]
-                                    v1 = g_acc[o + 1] * rs1[ni]
-                                    v2 = g_acc[o + 2] * rs0[ni]
-                                    v3 = g_acc[o + 3] * rs1[ni]
-                                    if cutlass.const_expr(self.gated):
-                                        if m_grp == Int32(0):
-                                            v0 = b3_act_gate(v0, self.activation, self.clamp_scale)
-                                            v1 = b3_act_gate(v1, self.activation, self.clamp_scale)
-                                            v2 = b3_act_gate(v2, self.activation, self.clamp_scale)
-                                            v3 = b3_act_gate(v3, self.activation, self.clamp_scale)
-                                        else:
-                                            v0 = b3_act_up(v0, self.clamp_scale, self.activation)
-                                            v1 = b3_act_up(v1, self.clamp_scale, self.activation)
-                                            v2 = b3_act_up(v2, self.clamp_scale, self.activation)
-                                            v3 = b3_act_up(v3, self.clamp_scale, self.activation)
-                                    else:
-                                        v0 = b3_act_ungated(v0, self.activation, self.clamp_scale)
-                                        v1 = b3_act_ungated(v1, self.activation, self.clamp_scale)
-                                        v2 = b3_act_ungated(v2, self.activation, self.clamp_scale)
-                                        v3 = b3_act_ungated(v3, self.activation, self.clamp_scale)
-                                    b3_st_shared_u32(
-                                        s_a + Uint32((r0 * Int32(128) + c) * Int32(2)),
-                                        b3_pack_f32x2_to_h2(v0, v1),
-                                    )
-                                    b3_st_shared_u32(
-                                        s_a + Uint32((r1 * Int32(128) + c) * Int32(2)),
-                                        b3_pack_f32x2_to_h2(v2, v3),
-                                    )
+                                        _p8k_fc1_prod_1plane_rate(w1_base_e, n16_u_base, pwarp, ptid, lane, is_m64, s_a, s_sfa, s_bu, s_tok, s_pair, packed_a_i64, scale_flat_i64, l2_policy, self.hidden, 3, self.use_noalloc, self.lut_entries, self.sign_xor_mode, 1152, rate_s_bits_packed=self.rate_s_bits_packed, exact_n128=exact_n128_fc1, stage_a=False, n_n32_lim=n_n32_u_lim)
+                                        b3_bar_sync(5, 384)
+                                        _p8k_fc1_prod_1plane_rate(w1_base_e + Int64(640), n16_u_base, pwarp, ptid, lane, is_m64, s_a, s_sfa, s_bu, s_tok, s_lut_lo, packed_a_i64, scale_flat_i64, l2_policy, self.hidden, 1, self.use_noalloc, self.lut_entries, self.sign_xor_mode, 1152, rate_s_bits_packed=self.rate_s_bits_packed, exact_n128=exact_n128_fc1, stage_a=False, n_n32_lim=n_n32_u_lim)
+                        b3_bar_arrive(5, 384)
                     else:
+                        n8_base = warp * Int32(4)
+                        ld_r_loc = lane & Int32(15)
+                        ld_c_hi = lane >> Int32(4)
+                        sfa_off = (lane >> Int32(2)) + ((lane & Int32(1)) << Int32(3))
+                        g_acc = cute.make_rmem_tensor((64,), Float32)
+                        u_acc = cute.make_rmem_tensor((64,), Float32)
+                        for ii in cutlass.range_constexpr(64):
+                            g_acc[ii] = Float32(0.0)
+                            u_acc[ii] = Float32(0.0)
                         k32 = Int32(0)
                         while k32 < n_k32:
                             b_stg = k32 & Int32(1)
@@ -1087,42 +1086,20 @@ class Bvt33WsFc1M128SiluKernel:
                             else:
                                 b3_bar_sync(2, 384)
                             _p8k_fc1_cons_k32_4m(
-                                g_acc,
-                                s_a,
-                                s_sfa,
-                                s_bg,
-                                a_cur,
-                                b_stg,
-                                m_base,
-                                n8_base,
-                                lane,
-                                ld_r_loc,
-                                ld_c_hi,
-                                sfa_off,
+                                g_acc, s_a, s_sfa, s_bg, a_cur, b_stg, Int32(0), n8_base, lane, ld_r_loc, ld_c_hi, sfa_off,
                             )
-                            if cutlass.const_expr(self.gated):
-                                _p8k_fc1_cons_k32_4m(
-                                    u_acc,
-                                    s_a,
-                                    s_sfa,
-                                    s_bu,
-                                    a_cur,
-                                    b_stg,
-                                    m_base,
-                                    n8_base,
-                                    lane,
-                                    ld_r_loc,
-                                    ld_c_hi,
-                                    sfa_off,
-                                )
+                            _p8k_fc1_cons_k32_4m(
+                                u_acc, s_a, s_sfa, s_bu, a_cur, b_stg, Int32(0), n8_base, lane, ld_r_loc, ld_c_hi, sfa_off,
+                            )
                             if k32 + Int32(2) < n_k32:
                                 if b_stg == Int32(0):
                                     b3_bar_arrive(3, 384)
                                 else:
                                     b3_bar_arrive(4, 384)
                             k32 = k32 + Int32(1)
-                        if cutlass.const_expr((str(self.sign_xor_mode) == "hyb_octant_dual2" or (str(self.tile_layout) in ("hyb_4x32", "hyb_n32k64") and str(self.sign_xor_mode) == "pair_msb_swap" and int(self.lut_entries) >= 4096))):
-                            if rate_m == Int32(8) or rate_m == Int32(12):
+                        if cutlass.const_expr(allow_dual2):
+                            rate_c = b3_ld_shared_i32(s_meta + Uint32(20))
+                            if rate_c == Int32(8) or rate_c == Int32(12):
                                 b3_bar_sync(5, 384)
                                 k32 = Int32(0)
                                 while k32 < n_k32:
@@ -1133,14 +1110,11 @@ class Bvt33WsFc1M128SiluKernel:
                                     else:
                                         b3_bar_sync(2, 384)
                                     _p8k_fc1_cons_k32_4m(
-                                        g_acc, s_a, s_sfa, s_bg, a_cur, b_stg,
-                                        m_base, n8_base, lane, ld_r_loc, ld_c_hi, sfa_off, 125,
+                                        g_acc, s_a, s_sfa, s_bg, a_cur, b_stg, Int32(0), n8_base, lane, ld_r_loc, ld_c_hi, sfa_off, 125,
                                     )
-                                    if cutlass.const_expr(self.gated):
-                                        _p8k_fc1_cons_k32_4m(
-                                            u_acc, s_a, s_sfa, s_bu, a_cur, b_stg,
-                                            m_base, n8_base, lane, ld_r_loc, ld_c_hi, sfa_off, 125,
-                                        )
+                                    _p8k_fc1_cons_k32_4m(
+                                        u_acc, s_a, s_sfa, s_bu, a_cur, b_stg, Int32(0), n8_base, lane, ld_r_loc, ld_c_hi, sfa_off, 125,
+                                    )
                                     if k32 + Int32(2) < n_k32:
                                         if b_stg == Int32(0):
                                             b3_bar_arrive(3, 384)
@@ -1148,71 +1122,380 @@ class Bvt33WsFc1M128SiluKernel:
                                             b3_bar_arrive(4, 384)
                                     k32 = k32 + Int32(1)
                         b3_bar_sync(5, 384)
-                        c_base = n_grp * Int32(32) + t_id * Int32(2)
-                        sg0 = cute.make_rmem_tensor((4,), Float32)
-                        sg1 = cute.make_rmem_tensor((4,), Float32)
-                        su0 = cute.make_rmem_tensor((4,), Float32)
-                        su1 = cute.make_rmem_tensor((4,), Float32)
+                        g_id = lane >> Int32(2)
+                        t_id = lane & Int32(3)
+                        eid_ep = b3_ld_shared_i32(s_meta + Uint32(16))
+                        n128_ep = b3_ld_shared_i32(s_meta + Uint32(12))
+                        c_base = warp * Int32(32) + t_id * Int32(2)
+                        rsg_base = Int64(w1_scales_ptr.toint()) + (
+                            Int64(eid_ep) * Int64(2 * self.inter) + Int64(n128_ep << Int32(7))
+                        ) * Int64(2)
+                        # ni-outer with packed u32 scale loads -> 4 scalar scale regs, 0 spills!
                         for ni in cutlass.range_constexpr(4):
                             c = c_base + Int32(ni * 8)
-                            sg0[ni] = b3_ld_nc_f16_as_f32(
-                                rsg_base + Int64(c) * Int64(2)
+                            rsg_c = rsg_base + Int64(c) * Int64(2)
+                            sg0_v, sg1_v = b3_unpack_h2_to_f32x2(b3_ld_nc_u32(rsg_c))
+                            su0_v, su1_v = b3_unpack_h2_to_f32x2(
+                                b3_ld_nc_u32(rsg_c + Int64(self.inter * 2))
                             )
-                            sg1[ni] = b3_ld_nc_f16_as_f32(
-                                rsg_base + Int64(c + Int32(1)) * Int64(2)
-                            )
-                            if cutlass.const_expr(self.gated):
-                                su0[ni] = b3_ld_nc_f16_as_f32(
-                                    rsu_base + Int64(c) * Int64(2)
-                                )
-                                su1[ni] = b3_ld_nc_f16_as_f32(
-                                    rsu_base + Int64(c + Int32(1)) * Int64(2)
-                                )
-                        for mi in cutlass.range_constexpr(4):
-                            r0 = m_base + Int32(mi * 16) + g_id
-                            r1 = r0 + Int32(8)
-                            for ni in cutlass.range_constexpr(4):
-                                c = c_base + Int32(ni * 8)
+                            b3_warp_sched_fence()
+                            for mi in cutlass.range_constexpr(4):
+                                r0 = Int32(mi * 16) + g_id
+                                r1 = r0 + Int32(8)
                                 o = mi * 16 + ni * 4
-                                if cutlass.const_expr(self.gated):
-                                    h_r0 = b3_pack_f32x2_to_h2(
-                                        b3_act_gated(g_acc[o + 0] * sg0[ni], u_acc[o + 0] * su0[ni], self.activation, self.clamp_scale),
-                                        b3_act_gated(g_acc[o + 1] * sg1[ni], u_acc[o + 1] * su1[ni], self.activation, self.clamp_scale),
-                                    )
-                                    h_r1 = b3_pack_f32x2_to_h2(
-                                        b3_act_gated(g_acc[o + 2] * sg0[ni], u_acc[o + 2] * su0[ni], self.activation, self.clamp_scale),
-                                        b3_act_gated(g_acc[o + 3] * sg1[ni], u_acc[o + 3] * su1[ni], self.activation, self.clamp_scale),
-                                    )
-                                else:
-                                    h_r0 = b3_pack_f32x2_to_h2(
-                                        b3_act_ungated(g_acc[o + 0] * sg0[ni], self.activation, self.clamp_scale),
-                                        b3_act_ungated(g_acc[o + 1] * sg1[ni], self.activation, self.clamp_scale),
-                                    )
-                                    h_r1 = b3_pack_f32x2_to_h2(
-                                        b3_act_ungated(g_acc[o + 2] * sg0[ni], self.activation, self.clamp_scale),
-                                        b3_act_ungated(g_acc[o + 3] * sg1[ni], self.activation, self.clamp_scale),
-                                    )
                                 b3_st_shared_u32(
                                     s_a + Uint32((r0 * Int32(128) + c) * Int32(2)),
-                                    h_r0,
+                                    b3_pack_f32x2_to_h2(
+                                        b3_act_gated(g_acc[o + 0] * sg0_v, u_acc[o + 0] * su0_v, self.activation, self.clamp_scale),
+                                        b3_act_gated(g_acc[o + 1] * sg1_v, u_acc[o + 1] * su1_v, self.activation, self.clamp_scale),
+                                    ),
                                 )
+                                b3_warp_sched_fence()
                                 b3_st_shared_u32(
                                     s_a + Uint32((r1 * Int32(128) + c) * Int32(2)),
-                                    h_r1,
+                                    b3_pack_f32x2_to_h2(
+                                        b3_act_gated(g_acc[o + 2] * sg0_v, u_acc[o + 2] * su0_v, self.activation, self.clamp_scale),
+                                        b3_act_gated(g_acc[o + 3] * sg1_v, u_acc[o + 3] * su1_v, self.activation, self.clamp_scale),
+                                    ),
                                 )
+                                b3_warp_sched_fence()
+                else:
+                    if warp >= Int32(8):
+                        n128_p = b3_ld_shared_i32(s_meta + Uint32(12))
+                        rate_p = b3_ld_shared_i32(s_meta + Uint32(20))
+                        ptid = tid - Int32(256)
+                        pwarp = warp - Int32(8)
+                        w1_base_e = Int64(w1_codes_ptr.toint()) + b3_ld_shared_i64(s_eoff)
+                        packed_a_i64 = Int64(packed_a_ptr.toint())
+                        scale_flat_i64 = Int64(scale_flat_ptr.toint())
+                        n16_g_base = n128_p * Int32(8)
+                        n16_u_base = Int32(self.inter // 16) + n16_g_base
+                        _p8k_fc1_stage_a_4p(
+                            s_a,
+                            s_sfa,
+                            s_tok,
+                            packed_a_i64,
+                            scale_flat_i64,
+                            ptid,
+                            Int32(0),
+                            Int32(0),
+                            is_m64,
+                            self.hidden,
+                        )
+                        if rate_p == Int32(0):
+                            _p8k_fc1_prod_loop_rate(
+                                w1_base_e, n16_g_base, n16_u_base, pwarp, ptid, lane, is_m64,
+                                s_a, s_sfa, s_bg, s_bu, s_tok, s_pair, packed_a_i64, scale_flat_i64,
+                                l2_policy, self.hidden, 0, self.use_noalloc, self.lut_entries,
+                                self.sign_xor_mode, self.gated, 0, self.tile_layout,
+                                rate_s_bits_packed=self.rate_s_bits_packed, exact_n128=exact_n128_fc1,
+                            )
+                        elif rate_p == Int32(1):
+                            _p8k_fc1_prod_loop_rate(
+                                w1_base_e, n16_g_base, n16_u_base, pwarp, ptid, lane, is_m64,
+                                s_a, s_sfa, s_bg, s_bu, s_tok, s_pair, packed_a_i64, scale_flat_i64,
+                                l2_policy, self.hidden, 1, self.use_noalloc, self.lut_entries,
+                                self.sign_xor_mode, self.gated, 0, self.tile_layout,
+                                rate_s_bits_packed=self.rate_s_bits_packed, exact_n128=exact_n128_fc1,
+                            )
+                        elif rate_p == Int32(3):
+                            _p8k_fc1_prod_loop_rate(
+                                w1_base_e, n16_g_base, n16_u_base, pwarp, ptid, lane, is_m64,
+                                s_a, s_sfa, s_bg, s_bu, s_tok, s_pair, packed_a_i64, scale_flat_i64,
+                                l2_policy, self.hidden, 3, self.use_noalloc, self.lut_entries,
+                                self.sign_xor_mode, self.gated, 0, self.tile_layout,
+                                rate_s_bits_packed=self.rate_s_bits_packed, exact_n128=exact_n128_fc1,
+                            )
+                        elif rate_p == Int32(5):
+                            _p8k_fc1_prod_loop_rate(
+                                w1_base_e, n16_g_base, n16_u_base, pwarp, ptid, lane, is_m64,
+                                s_a, s_sfa, s_bg, s_bu, s_tok, s_pair, packed_a_i64, scale_flat_i64,
+                                l2_policy, self.hidden, 5, self.use_noalloc, self.lut_entries,
+                                self.sign_xor_mode, self.gated, 0, self.tile_layout,
+                                rate_s_bits_packed=self.rate_s_bits_packed, exact_n128=exact_n128_fc1,
+                            )
+                        elif rate_p == Int32(6):
+                            _p8k_fc1_prod_loop_rate(
+                                w1_base_e, n16_g_base, n16_u_base, pwarp, ptid, lane, is_m64,
+                                s_a, s_sfa, s_bg, s_bu, s_tok, s_pair, packed_a_i64, scale_flat_i64,
+                                l2_policy, self.hidden, 6, self.use_noalloc, self.lut_entries,
+                                self.sign_xor_mode, self.gated, 0, self.tile_layout,
+                                rate_s_bits_packed=self.rate_s_bits_packed, exact_n128=exact_n128_fc1,
+                            )
+                        elif rate_p == Int32(7):
+                            _p8k_fc1_prod_loop_rate(
+                                w1_base_e, n16_g_base, n16_u_base, pwarp, ptid, lane, is_m64,
+                                s_a, s_sfa, s_bg, s_bu, s_tok, s_pair, packed_a_i64, scale_flat_i64,
+                                l2_policy, self.hidden, 7, self.use_noalloc, self.lut_entries,
+                                self.sign_xor_mode, self.gated, 0, self.tile_layout,
+                                rate_s_bits_packed=self.rate_s_bits_packed, exact_n128=exact_n128_fc1,
+                            )
+                        else:
+                            if cutlass.const_expr(allow_dual2):
+                                s_lut_lo = s_pair + Uint32(self.lut_entries)
+                                if rate_p == Int32(8):
+                                    _p8k_fc1_prod_loop_rate(
+                                        w1_base_e, n16_g_base, n16_u_base, pwarp, ptid, lane, is_m64,
+                                        s_a, s_sfa, s_bg, s_bu, s_tok, s_pair, packed_a_i64, scale_flat_i64,
+                                        l2_policy, self.hidden, 3, self.use_noalloc, self.lut_entries,
+                                        self.sign_xor_mode, self.gated, 640 if str(self.tile_layout) == "hyb_4x32" else 1280, self.tile_layout,
+                                        rate_s_bits_packed=self.rate_s_bits_packed, exact_n128=exact_n128_fc1,
+                                    )
+                                    b3_bar_sync(5, 384)
+                                    _p8k_fc1_stage_a_4p(
+                                        s_a, s_sfa, s_tok, packed_a_i64, scale_flat_i64,
+                                        ptid, Int32(0), Int32(0), is_m64, self.hidden,
+                                    )
+                                    _p8k_fc1_prod_loop_rate(
+                                        w1_base_e + Int64(320 if str(self.tile_layout) == "hyb_4x32" else 640), n16_g_base, n16_u_base, pwarp, ptid, lane, is_m64,
+                                        s_a, s_sfa, s_bg, s_bu, s_tok, s_lut_lo, packed_a_i64, scale_flat_i64,
+                                        l2_policy, self.hidden, 3, self.use_noalloc, self.lut_entries,
+                                        self.sign_xor_mode, self.gated, 640 if str(self.tile_layout) == "hyb_4x32" else 1280, self.tile_layout,
+                                        rate_s_bits_packed=self.rate_s_bits_packed, exact_n128=exact_n128_fc1,
+                                    )
+                                else:
+                                    _p8k_fc1_prod_loop_rate(
+                                        w1_base_e, n16_g_base, n16_u_base, pwarp, ptid, lane, is_m64,
+                                        s_a, s_sfa, s_bg, s_bu, s_tok, s_pair, packed_a_i64, scale_flat_i64,
+                                        l2_policy, self.hidden, 3, self.use_noalloc, self.lut_entries,
+                                        self.sign_xor_mode, self.gated, 576 if str(self.tile_layout) == "hyb_4x32" else 1152, self.tile_layout,
+                                        rate_s_bits_packed=self.rate_s_bits_packed, exact_n128=exact_n128_fc1,
+                                    )
+                                    b3_bar_sync(5, 384)
+                                    _p8k_fc1_stage_a_4p(
+                                        s_a, s_sfa, s_tok, packed_a_i64, scale_flat_i64,
+                                        ptid, Int32(0), Int32(0), is_m64, self.hidden,
+                                    )
+                                    _p8k_fc1_prod_loop_rate(
+                                        w1_base_e + Int64(320 if str(self.tile_layout) == "hyb_4x32" else 640), n16_g_base, n16_u_base, pwarp, ptid, lane, is_m64,
+                                        s_a, s_sfa, s_bg, s_bu, s_tok, s_lut_lo, packed_a_i64, scale_flat_i64,
+                                        l2_policy, self.hidden, 1, self.use_noalloc, self.lut_entries,
+                                        self.sign_xor_mode, self.gated, 576 if str(self.tile_layout) == "hyb_4x32" else 1152, self.tile_layout,
+                                        rate_s_bits_packed=self.rate_s_bits_packed, exact_n128=exact_n128_fc1,
+                                    )
+                        b3_bar_arrive(5, 384)
+                    else:
+                        m_grp = warp >> Int32(2)
+                        m_base = (
+                            (m_grp * Int32(64))
+                            if cutlass.const_expr(use_8p4c_m64)
+                            else (Int32(0) if is_m64 != Int32(0) else (m_grp * Int32(64)))
+                        )
+                        n8_base = (warp & Int32(3)) * Int32(4)
+                        ld_r_loc = lane & Int32(15)
+                        ld_c_hi = lane >> Int32(4)
+                        sfa_off = (lane >> Int32(2)) + ((lane & Int32(1)) << Int32(3))
+                        g_acc = cute.make_rmem_tensor((64,), Float32)
+                        u_acc = cute.make_rmem_tensor((64,), Float32)
+                        for ii in cutlass.range_constexpr(64):
+                            g_acc[ii] = Float32(0.0)
+                            u_acc[ii] = Float32(0.0)
+
+                        if cutlass.const_expr(self.gated and (not use_8p4c_m64)) and is_m64 != Int32(0):
+                            s_b_my = s_bg if (m_grp == Int32(0) or not cutlass.const_expr(self.gated)) else s_bu
+                            k32 = Int32(0)
+                            while k32 < n_k32:
+                                b_stg = k32 & Int32(1)
+                                a_cur = k32 & Int32(3)
+                                if b_stg == Int32(0):
+                                    b3_bar_sync(1, 384)
+                                else:
+                                    b3_bar_sync(2, 384)
+                                if cutlass.const_expr(self.gated) or m_grp == Int32(0):
+                                    _p8k_fc1_cons_k32_4m(
+                                        g_acc, s_a, s_sfa, s_b_my, a_cur, b_stg, Int32(0), n8_base, lane, ld_r_loc, ld_c_hi, sfa_off,
+                                    )
+                                if k32 + Int32(2) < n_k32:
+                                    if b_stg == Int32(0):
+                                        b3_bar_arrive(3, 384)
+                                    else:
+                                        b3_bar_arrive(4, 384)
+                                k32 = k32 + Int32(1)
+                            if cutlass.const_expr(allow_dual2):
+                                rate_c = b3_ld_shared_i32(s_meta + Uint32(20))
+                                if rate_c == Int32(8) or rate_c == Int32(12):
+                                    b3_bar_sync(5, 384)
+                                    k32 = Int32(0)
+                                    while k32 < n_k32:
+                                        b_stg = k32 & Int32(1)
+                                        a_cur = k32 & Int32(3)
+                                        if b_stg == Int32(0):
+                                            b3_bar_sync(1, 384)
+                                        else:
+                                            b3_bar_sync(2, 384)
+                                        if cutlass.const_expr(self.gated) or m_grp == Int32(0):
+                                            _p8k_fc1_cons_k32_4m(
+                                                g_acc, s_a, s_sfa, s_b_my, a_cur, b_stg, Int32(0), n8_base, lane, ld_r_loc, ld_c_hi, sfa_off, 125,
+                                            )
+                                        if k32 + Int32(2) < n_k32:
+                                            if b_stg == Int32(0):
+                                                b3_bar_arrive(3, 384)
+                                            else:
+                                                b3_bar_arrive(4, 384)
+                                        k32 = k32 + Int32(1)
+                            b3_bar_sync(5, 384)
+                            g_id = lane >> Int32(2)
+                            t_id = lane & Int32(3)
+                            eid_ep = b3_ld_shared_i32(s_meta + Uint32(16))
+                            n128_ep = b3_ld_shared_i32(s_meta + Uint32(12))
+                            rsg_base = Int64(w1_scales_ptr.toint()) + (
+                                Int64(eid_ep) * Int64(2 * self.inter) + Int64(n128_ep << Int32(7))
+                            ) * Int64(2)
+                            rsu_base = rsg_base + Int64(self.inter * 2)
+                            c_base = (warp & Int32(3)) * Int32(32) + t_id * Int32(2)
+                            row_off = m_grp * Int32(64)
+                            my_rs_base = rsg_base if m_grp == Int32(0) else rsu_base
+                            for ni in cutlass.range_constexpr(4):
+                                c = c_base + Int32(ni * 8)
+                                rs0_v, rs1_v = b3_unpack_h2_to_f32x2(
+                                    b3_ld_nc_u32(my_rs_base + Int64(c) * Int64(2))
+                                )
+                                for mi in cutlass.range_constexpr(4):
+                                    r0 = row_off + Int32(mi * 16) + g_id
+                                    r1 = r0 + Int32(8)
+                                    o = mi * 16 + ni * 4
+                                    v0 = g_acc[o + 0] * rs0_v
+                                    v1 = g_acc[o + 1] * rs1_v
+                                    v2 = g_acc[o + 2] * rs0_v
+                                    v3 = g_acc[o + 3] * rs1_v
+                                    if m_grp == Int32(0):
+                                        v0 = b3_act_gate(v0, self.activation, self.clamp_scale)
+                                        v1 = b3_act_gate(v1, self.activation, self.clamp_scale)
+                                        v2 = b3_act_gate(v2, self.activation, self.clamp_scale)
+                                        v3 = b3_act_gate(v3, self.activation, self.clamp_scale)
+                                    else:
+                                        v0 = b3_act_up(v0, self.clamp_scale, self.activation)
+                                        v1 = b3_act_up(v1, self.clamp_scale, self.activation)
+                                        v2 = b3_act_up(v2, self.clamp_scale, self.activation)
+                                        v3 = b3_act_up(v3, self.clamp_scale, self.activation)
+                                    b3_st_shared_u32(
+                                        s_a + Uint32((r0 * Int32(128) + c) * Int32(2)),
+                                        b3_pack_f32x2_to_h2(v0, v1),
+                                    )
+                                    b3_st_shared_u32(
+                                        s_a + Uint32((r1 * Int32(128) + c) * Int32(2)),
+                                        b3_pack_f32x2_to_h2(v2, v3),
+                                    )
+                                b3_warp_sched_fence()
+                        else:
+                            k32 = Int32(0)
+                            while k32 < n_k32:
+                                b_stg = k32 & Int32(1)
+                                a_cur = k32 & Int32(3)
+                                if b_stg == Int32(0):
+                                    b3_bar_sync(1, 384)
+                                else:
+                                    b3_bar_sync(2, 384)
+                                _p8k_fc1_cons_k32_4m(
+                                    g_acc, s_a, s_sfa, s_bg, a_cur, b_stg, m_base, n8_base, lane, ld_r_loc, ld_c_hi, sfa_off,
+                                )
+                                if cutlass.const_expr(self.gated):
+                                    _p8k_fc1_cons_k32_4m(
+                                        u_acc, s_a, s_sfa, s_bu, a_cur, b_stg, m_base, n8_base, lane, ld_r_loc, ld_c_hi, sfa_off,
+                                    )
+                                if k32 + Int32(2) < n_k32:
+                                    if b_stg == Int32(0):
+                                        b3_bar_arrive(3, 384)
+                                    else:
+                                        b3_bar_arrive(4, 384)
+                                k32 = k32 + Int32(1)
+                            if cutlass.const_expr(allow_dual2):
+                                rate_c = b3_ld_shared_i32(s_meta + Uint32(20))
+                                if rate_c == Int32(8) or rate_c == Int32(12):
+                                    b3_bar_sync(5, 384)
+                                    k32 = Int32(0)
+                                    while k32 < n_k32:
+                                        b_stg = k32 & Int32(1)
+                                        a_cur = k32 & Int32(3)
+                                        if b_stg == Int32(0):
+                                            b3_bar_sync(1, 384)
+                                        else:
+                                            b3_bar_sync(2, 384)
+                                        _p8k_fc1_cons_k32_4m(
+                                            g_acc, s_a, s_sfa, s_bg, a_cur, b_stg, m_base, n8_base, lane, ld_r_loc, ld_c_hi, sfa_off, 125,
+                                        )
+                                        if cutlass.const_expr(self.gated):
+                                            _p8k_fc1_cons_k32_4m(
+                                                u_acc, s_a, s_sfa, s_bu, a_cur, b_stg, m_base, n8_base, lane, ld_r_loc, ld_c_hi, sfa_off, 125,
+                                            )
+                                        if k32 + Int32(2) < n_k32:
+                                            if b_stg == Int32(0):
+                                                b3_bar_arrive(3, 384)
+                                            else:
+                                                b3_bar_arrive(4, 384)
+                                        k32 = k32 + Int32(1)
+                            b3_bar_sync(5, 384)
+                            g_id = lane >> Int32(2)
+                            t_id = lane & Int32(3)
+                            eid_ep = b3_ld_shared_i32(s_meta + Uint32(16))
+                            n128_ep = b3_ld_shared_i32(s_meta + Uint32(12))
+                            rsg_base = Int64(w1_scales_ptr.toint()) + (
+                                Int64(eid_ep) * Int64(2 * self.inter if cutlass.const_expr(self.gated) else self.inter)
+                                + Int64(n128_ep << Int32(7))
+                            ) * Int64(2)
+                            c_base = (warp & Int32(3)) * Int32(32) + t_id * Int32(2)
+                            # ni-outer with packed u32 scale loads -> 4 scalar scale regs, 0 spills!
+                            for ni in cutlass.range_constexpr(4):
+                                c = c_base + Int32(ni * 8)
+                                rsg_c = rsg_base + Int64(c) * Int64(2)
+                                sg0_v, sg1_v = b3_unpack_h2_to_f32x2(b3_ld_nc_u32(rsg_c))
+                                if cutlass.const_expr(self.gated):
+                                    su0_v, su1_v = b3_unpack_h2_to_f32x2(
+                                        b3_ld_nc_u32(rsg_c + Int64(self.inter * 2))
+                                    )
+                                b3_warp_sched_fence()
+                                for mi in cutlass.range_constexpr(4):
+                                    r0 = m_base + Int32(mi * 16) + g_id
+                                    r1 = r0 + Int32(8)
+                                    o = mi * 16 + ni * 4
+                                    if cutlass.const_expr(self.gated):
+                                        b3_st_shared_u32(
+                                            s_a + Uint32((r0 * Int32(128) + c) * Int32(2)),
+                                            b3_pack_f32x2_to_h2(
+                                                b3_act_gated(g_acc[o + 0] * sg0_v, u_acc[o + 0] * su0_v, self.activation, self.clamp_scale),
+                                                b3_act_gated(g_acc[o + 1] * sg1_v, u_acc[o + 1] * su1_v, self.activation, self.clamp_scale),
+                                            ),
+                                        )
+                                        b3_warp_sched_fence()
+                                        b3_st_shared_u32(
+                                            s_a + Uint32((r1 * Int32(128) + c) * Int32(2)),
+                                            b3_pack_f32x2_to_h2(
+                                                b3_act_gated(g_acc[o + 2] * sg0_v, u_acc[o + 2] * su0_v, self.activation, self.clamp_scale),
+                                                b3_act_gated(g_acc[o + 3] * sg1_v, u_acc[o + 3] * su1_v, self.activation, self.clamp_scale),
+                                            ),
+                                        )
+                                    else:
+                                        b3_st_shared_u32(
+                                            s_a + Uint32((r0 * Int32(128) + c) * Int32(2)),
+                                            b3_pack_f32x2_to_h2(
+                                                b3_act_ungated(g_acc[o + 0] * sg0_v, self.activation, self.clamp_scale),
+                                                b3_act_ungated(g_acc[o + 1] * sg1_v, self.activation, self.clamp_scale),
+                                            ),
+                                        )
+                                        b3_st_shared_u32(
+                                            s_a + Uint32((r1 * Int32(128) + c) * Int32(2)),
+                                            b3_pack_f32x2_to_h2(
+                                                b3_act_ungated(g_acc[o + 2] * sg0_v, self.activation, self.clamp_scale),
+                                                b3_act_ungated(g_acc[o + 3] * sg1_v, self.activation, self.clamp_scale),
+                                            ),
+                                        )
+                                    b3_warp_sched_fence()
                 cute.arch.sync_threads()
 
+                t_off_ep = b3_ld_shared_i32(s_meta + Uint32(4))
+                t_cnt_ep = b3_ld_shared_i32(s_meta + Uint32(8))
+                n128_ep2 = b3_ld_shared_i32(s_meta + Uint32(12))
                 ia_i64 = Int64(d_inter_a_ptr.toint())
                 isf_i64 = Int64(d_inter_sf_ptr.toint())
                 rr = warp
-                while rr < t_cnt_m:
-                    srow = Int64(t_off_m + rr)
+                while rr < t_cnt_ep:
+                    srow = Int64(t_off_ep + rr)
                     col = lane << Int32(2)
                     v0 = Float32(0.0)
                     v1 = Float32(0.0)
                     v2 = Float32(0.0)
                     v3 = Float32(0.0)
-                    if cutlass.const_expr(self.gated) and is_m64 != Int32(0):
+                    if cutlass.const_expr(self.gated and (not use_8p4c_m64)) and is_m64 != Int32(0):
                         rg0, rg1 = b3_ld_shared_v2_u32(
                             s_a + Uint32((rr * Int32(128) + col) * Int32(2))
                         )
@@ -1245,14 +1528,14 @@ class Bvt33WsFc1M128SiluKernel:
                     b3_st_global_u32(
                         ia_i64
                         + srow * Int64(self.inter)
-                        + Int64((n128_m << Int32(7)) + col),
+                        + Int64((n128_ep2 << Int32(7)) + col),
                         b3_f32x4_to_e4m3x4(v0, v1, v2, v3, inv_s),
                     )
                     if (lane & Int32(7)) == Int32(0):
                         b3_st_global_u8(
                             isf_i64
                             + srow * Int64(self.inter // 32)
-                            + Int64((n128_m << Int32(2)) + (lane >> Int32(3))),
+                            + Int64((n128_ep2 << Int32(2)) + (lane >> Int32(3))),
                             ue,
                         )
                     rr = rr + Int32(12)
@@ -1391,16 +1674,39 @@ def _p8k_fc2_prod_2p_rate(
         )
         k_step = N32K64_RATE_KSTEP[int(rate)]
         bb_hi = 16 if (k_step & 1) != 0 else 0
+        n_words = N32K64_RATE_SB_BYTES[int(rate)] // 128
         n32_0 = (n16_base >> Int32(1)) + pwarp * Int32(2)
         n32_1 = n32_0 + Int32(1)
-        v0 = (n32_0 < Int32(n_n32_max)) if cutlass.const_expr(int(n_n32_max) > 0) else (n32_0 >= Int32(0))
-        v1 = (n32_1 < Int32(n_n32_max)) if cutlass.const_expr(int(n_n32_max) > 0) else (n32_1 >= Int32(0))
+        exact_n = int(n_n32_max) == 0
+        v0 = (n32_0 < Int32(n_n32_max)) if cutlass.const_expr(not exact_n) else (n32_0 >= Int32(0))
+        v1 = (n32_1 < Int32(n_n32_max)) if cutlass.const_expr(not exact_n) else (n32_1 >= Int32(0))
         n_k64 = Int32((inter + 63) // 64)
+        row0 = (
+            w2_base_e
+            + Int64(n32_0 if (cutlass.const_expr(exact_n) or v0) else Int32(0))
+            * Int64(n_k64)
+            * sb64_bytes
+        )
+        row1 = (
+            w2_base_e
+            + Int64(n32_1 if (cutlass.const_expr(exact_n) or v1) else Int32(0))
+            * Int64(n_k64)
+            * sb64_bytes
+        )
+        # Peel k64=0 raw LDGs (evict_first=False: L1::no_allocate, hot experts stay in 96 MiB L2)
+        cur0 = cute.make_rmem_tensor((n_words,), Uint32)
+        cur1 = cute.make_rmem_tensor((n_words,), Uint32)
+        r0_init = bvt33_ldg_n32k64_raw(row0, lane, rate, l2_policy, use_noalloc, False)
+        r1_init = bvt33_ldg_n32k64_raw(row1, lane, rate, l2_policy, use_noalloc, False)
+        for wi in cutlass.range_constexpr(n_words):
+            cur0[wi] = r0_init[wi]
+            cur1[wi] = r1_init[wi]
         k64 = Int32(0)
         while k64 < n_k64:
             k32_a = k64 << Int32(1)
             k32_b = k32_a + Int32(1)
-            # Load below bar_sync(3) so Bvt33WsFc2M128Kernel stays <= 168 regs (2 CTAs/SM)!
+            raw0 = tuple(cur0[wi] for wi in range(n_words))
+            raw1 = tuple(cur1[wi] for wi in range(n_words))
             if k32_a >= Int32(2):
                 b3_bar_sync(3, 192)
             if k32_a + Int32(1) < n_k32:
@@ -1409,29 +1715,44 @@ def _p8k_fc2_prod_2p_rate(
                     ptid, (k32_a + Int32(1)) & Int32(3), k32_a + Int32(1), inter,
                 )
             b_off0 = Uint32((n8_0 * Int32(32) + lane) << Int32(3))
-            sb0 = w2_base_e + (Int64(n32_0 if v0 else Int32(0)) * Int64(n_k64) + Int64(k64)) * sb64_bytes
-            sl0_a, sl0_b = bvt33_load_n32k64_const(sb0, lane, rate, l2_policy, use_noalloc)
-            if v0:
+            sl0_a, sl0_b = bvt33_halo_n32k64_const(raw0, lane, rate)
+            if cutlass.const_expr(exact_n):
                 for ni in cutlass.range_constexpr(4):
                     p0, p1 = bvt33_unpack_n32k64_qmma_ni(sl0_a, s_pair, ni, rate, 0, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
                     b33_st_shared_v2_u32(s_b + b_off0 + Uint32(ni * 256), p0, p1)
-            else:
-                for ni in cutlass.range_constexpr(4):
-                    b33_st_shared_v2_u32(s_b + b_off0 + Uint32(ni * 256), Uint32(0), Uint32(0))
-            sb1 = w2_base_e + (Int64(n32_1 if v1 else Int32(0)) * Int64(n_k64) + Int64(k64)) * sb64_bytes
-            sl1_a, sl1_b = bvt33_load_n32k64_const(sb1, lane, rate, l2_policy, use_noalloc)
-            if v1:
+                sl1_a, sl1_b = bvt33_halo_n32k64_const(raw1, lane, rate)
                 for ni in cutlass.range_constexpr(4):
                     p0, p1 = bvt33_unpack_n32k64_qmma_ni(sl1_a, s_pair, ni, rate, 0, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
                     b33_st_shared_v2_u32(s_b + b_off0 + Uint32((4 + ni) * 256), p0, p1)
             else:
-                for ni in cutlass.range_constexpr(4):
-                    b33_st_shared_v2_u32(s_b + b_off0 + Uint32((4 + ni) * 256), Uint32(0), Uint32(0))
+                sl1_a, sl1_b = bvt33_halo_n32k64_const(raw1, lane, rate)
+                if v0:
+                    for ni in cutlass.range_constexpr(4):
+                        p0, p1 = bvt33_unpack_n32k64_qmma_ni(sl0_a, s_pair, ni, rate, 0, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
+                        b33_st_shared_v2_u32(s_b + b_off0 + Uint32(ni * 256), p0, p1)
+                else:
+                    for ni in cutlass.range_constexpr(4):
+                        b33_st_shared_v2_u32(s_b + b_off0 + Uint32(ni * 256), Uint32(0), Uint32(0))
+                if v1:
+                    for ni in cutlass.range_constexpr(4):
+                        p0, p1 = bvt33_unpack_n32k64_qmma_ni(sl1_a, s_pair, ni, rate, 0, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
+                        b33_st_shared_v2_u32(s_b + b_off0 + Uint32((4 + ni) * 256), p0, p1)
+                else:
+                    for ni in cutlass.range_constexpr(4):
+                        b33_st_shared_v2_u32(s_b + b_off0 + Uint32((4 + ni) * 256), Uint32(0), Uint32(0))
             if k32_a + Int32(1) < n_k32:
                 b3_cp_async_wait(1)
             else:
                 b3_cp_async_wait(0)
             b3_bar_arrive(1, 192)
+            # Issue k64+1 LDGs AFTER sl0_a/sl1_a are consumed -> 0 overlap with raw0/raw1 AND hides latency during sl0_b/sl1_b + MMA!
+            if k64 + Int32(1) < n_k64:
+                nxt_off = Int64(k64 + Int32(1)) * sb64_bytes
+                n0 = bvt33_ldg_n32k64_raw(row0 + nxt_off, lane, rate, l2_policy, use_noalloc, False)
+                n1 = bvt33_ldg_n32k64_raw(row1 + nxt_off, lane, rate, l2_policy, use_noalloc, False)
+                for wi in cutlass.range_constexpr(n_words):
+                    cur0[wi] = n0[wi]
+                    cur1[wi] = n1[wi]
             if k32_b < n_k32:
                 if k32_b >= Int32(2):
                     b3_bar_sync(4, 192)
@@ -1441,20 +1762,28 @@ def _p8k_fc2_prod_2p_rate(
                         ptid, (k32_b + Int32(1)) & Int32(3), k32_b + Int32(1), inter,
                     )
                 b_off1 = Uint32(4096) + Uint32((n8_0 * Int32(32) + lane) << Int32(3))
-                if v0:
+                if cutlass.const_expr(exact_n):
                     for ni in cutlass.range_constexpr(4):
                         p0, p1 = bvt33_unpack_n32k64_qmma_ni(sl0_b, s_pair, ni, rate, bb_hi, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
                         b33_st_shared_v2_u32(s_b + b_off1 + Uint32(ni * 256), p0, p1)
-                else:
-                    for ni in cutlass.range_constexpr(4):
-                        b33_st_shared_v2_u32(s_b + b_off1 + Uint32(ni * 256), Uint32(0), Uint32(0))
-                if v1:
                     for ni in cutlass.range_constexpr(4):
                         p0, p1 = bvt33_unpack_n32k64_qmma_ni(sl1_b, s_pair, ni, rate, bb_hi, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
                         b33_st_shared_v2_u32(s_b + b_off1 + Uint32((4 + ni) * 256), p0, p1)
                 else:
-                    for ni in cutlass.range_constexpr(4):
-                        b33_st_shared_v2_u32(s_b + b_off1 + Uint32((4 + ni) * 256), Uint32(0), Uint32(0))
+                    if v0:
+                        for ni in cutlass.range_constexpr(4):
+                            p0, p1 = bvt33_unpack_n32k64_qmma_ni(sl0_b, s_pair, ni, rate, bb_hi, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
+                            b33_st_shared_v2_u32(s_b + b_off1 + Uint32(ni * 256), p0, p1)
+                    else:
+                        for ni in cutlass.range_constexpr(4):
+                            b33_st_shared_v2_u32(s_b + b_off1 + Uint32(ni * 256), Uint32(0), Uint32(0))
+                    if v1:
+                        for ni in cutlass.range_constexpr(4):
+                            p0, p1 = bvt33_unpack_n32k64_qmma_ni(sl1_b, s_pair, ni, rate, bb_hi, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
+                            b33_st_shared_v2_u32(s_b + b_off1 + Uint32((4 + ni) * 256), p0, p1)
+                    else:
+                        for ni in cutlass.range_constexpr(4):
+                            b33_st_shared_v2_u32(s_b + b_off1 + Uint32((4 + ni) * 256), Uint32(0), Uint32(0))
                 if k32_b + Int32(1) < n_k32:
                     b3_cp_async_wait(1)
                 else:
@@ -1630,13 +1959,34 @@ def _p8k_fc2_prod_4p_rate(
         )
         k_step = N32K64_RATE_KSTEP[int(rate)]
         bb_hi = 16 if (k_step & 1) != 0 else 0
+        n_words = N32K64_RATE_SB_BYTES[int(rate)] // 128
         n32_0 = (n16_base >> Int32(1)) + pwarp
-        v0 = (n32_0 < Int32(n_n32_max)) if cutlass.const_expr(int(n_n32_max) > 0) else (n32_0 >= Int32(0))
+        exact_n = int(n_n32_max) == 0
+        v0 = (n32_0 < Int32(n_n32_max)) if cutlass.const_expr(not exact_n) else (n32_0 >= Int32(0))
         n_k64 = Int32((inter + 63) // 64)
+        row0 = (
+            w2_base_e
+            + Int64(n32_0 if (cutlass.const_expr(exact_n) or v0) else Int32(0))
+            * Int64(n_k64)
+            * sb64_bytes
+        )
+        # Peel k64=0 raw LDG (evict_first=False: L1::no_allocate, hot experts stay in 96 MiB L2)
+        cur0 = cute.make_rmem_tensor((n_words,), Uint32)
+        r0_init = bvt33_ldg_n32k64_raw(row0, lane, rate, l2_policy, use_noalloc, False)
+        for wi in cutlass.range_constexpr(n_words):
+            cur0[wi] = r0_init[wi]
         k64 = Int32(0)
         while k64 < n_k64:
             k32_a = k64 << Int32(1)
             k32_b = k32_a + Int32(1)
+            raw0 = tuple(cur0[wi] for wi in range(n_words))
+            # Issue k64+1 LDG.E.128 BEFORE bar_sync(3) & unpack!
+            if k64 + Int32(1) < n_k64:
+                n0 = bvt33_ldg_n32k64_raw(
+                    row0 + Int64(k64 + Int32(1)) * sb64_bytes, lane, rate, l2_policy, use_noalloc, False
+                )
+                for wi in cutlass.range_constexpr(n_words):
+                    cur0[wi] = n0[wi]
             if k32_a >= Int32(2):
                 b3_bar_sync(3, 192)
             if k32_a + Int32(1) < n_k32:
@@ -1645,15 +1995,19 @@ def _p8k_fc2_prod_4p_rate(
                     ptid, (k32_a + Int32(1)) & Int32(3), k32_a + Int32(1), inter,
                 )
             b_off0 = Uint32((n8_0 * Int32(32) + lane) << Int32(3))
-            sb0 = w2_base_e + (Int64(n32_0 if v0 else Int32(0)) * Int64(n_k64) + Int64(k64)) * sb64_bytes
-            sl0_a, sl0_b = bvt33_load_n32k64_const(sb0, lane, rate, l2_policy, use_noalloc)
-            if v0:
+            sl0_a, sl0_b = bvt33_halo_n32k64_const(raw0, lane, rate)
+            if cutlass.const_expr(exact_n):
                 for ni in cutlass.range_constexpr(4):
                     p0, p1 = bvt33_unpack_n32k64_qmma_ni(sl0_a, s_pair, ni, rate, 0, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
                     b33_st_shared_v2_u32(s_b + b_off0 + Uint32(ni * 256), p0, p1)
             else:
-                for ni in cutlass.range_constexpr(4):
-                    b33_st_shared_v2_u32(s_b + b_off0 + Uint32(ni * 256), Uint32(0), Uint32(0))
+                if v0:
+                    for ni in cutlass.range_constexpr(4):
+                        p0, p1 = bvt33_unpack_n32k64_qmma_ni(sl0_a, s_pair, ni, rate, 0, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
+                        b33_st_shared_v2_u32(s_b + b_off0 + Uint32(ni * 256), p0, p1)
+                else:
+                    for ni in cutlass.range_constexpr(4):
+                        b33_st_shared_v2_u32(s_b + b_off0 + Uint32(ni * 256), Uint32(0), Uint32(0))
             if k32_a + Int32(1) < n_k32:
                 b3_cp_async_wait(1)
             else:
@@ -1668,13 +2022,18 @@ def _p8k_fc2_prod_4p_rate(
                         ptid, (k32_b + Int32(1)) & Int32(3), k32_b + Int32(1), inter,
                     )
                 b_off1 = Uint32(4096) + Uint32((n8_0 * Int32(32) + lane) << Int32(3))
-                if v0:
+                if cutlass.const_expr(exact_n):
                     for ni in cutlass.range_constexpr(4):
                         p0, p1 = bvt33_unpack_n32k64_qmma_ni(sl0_b, s_pair, ni, rate, bb_hi, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
                         b33_st_shared_v2_u32(s_b + b_off1 + Uint32(ni * 256), p0, p1)
                 else:
-                    for ni in cutlass.range_constexpr(4):
-                        b33_st_shared_v2_u32(s_b + b_off1 + Uint32(ni * 256), Uint32(0), Uint32(0))
+                    if v0:
+                        for ni in cutlass.range_constexpr(4):
+                            p0, p1 = bvt33_unpack_n32k64_qmma_ni(sl0_b, s_pair, ni, rate, bb_hi, lut_entries, sign_xor_mode, rate_s_bits_packed=rate_s_bits_packed)
+                            b33_st_shared_v2_u32(s_b + b_off1 + Uint32(ni * 256), p0, p1)
+                    else:
+                        for ni in cutlass.range_constexpr(4):
+                            b33_st_shared_v2_u32(s_b + b_off1 + Uint32(ni * 256), Uint32(0), Uint32(0))
                 if k32_b + Int32(1) < n_k32:
                     b3_cp_async_wait(1)
                 else:
@@ -2107,16 +2466,22 @@ class Bvt33WsFc2M128Kernel:
         t_id = lane & Int32(3)
         ld_r_loc = lane & Int32(15)
         ld_c_hi = lane >> Int32(4)
-        l2_policy = create_l2_evict_first_policy()
+        l2_policy = (
+            Uint64(0)
+            if cutlass.const_expr(str(self.tile_layout) == "hyb_n32k64")
+            else create_l2_evict_first_policy()
+        )
 
         meta_i64 = Int64(d_meta_ptr.toint())
         if tid == Int32(0):
             b3_st_shared_i32(
                 s_meta + Uint32(24), b3_ld_nc_i32(meta_i64) * Int32((self.hidden + 127) // 128)
             )
+            # Store n_k32 in unused s_meta+28 so LLVM never unrolls short-K consumer loops (e.g. Kimi I=384)
+            b3_st_shared_i32(s_meta + Uint32(28), Int32(self.inter // 32))
         cute.arch.sync_threads()
 
-        n_k32 = Int32(self.inter // 32)
+        n_k32 = b3_ld_shared_i32(s_meta + Uint32(28))
         ia_i64 = Int64(d_inter_a_ptr.toint())
         isf_i64 = Int64(d_inter_sf_ptr.toint())
         acc_i64 = Int64(accum_f32_ptr.toint())
@@ -2394,10 +2759,7 @@ class Bvt33WsFc2M128Kernel:
                                     Int64(tok) * Int64(self.hidden)
                                     + Int64((n128_m << Int32(7)) + (lane << Int32(2)))
                                 ) * Int64(4)
-                                b33_red_add_f32(dst, f0 * wt)
-                                b33_red_add_f32(dst + Int64(4), f1 * wt)
-                                b33_red_add_f32(dst + Int64(8), f2 * wt)
-                                b33_red_add_f32(dst + Int64(12), f3 * wt)
+                                b33_red_add_v4_f32(dst, f0 * wt, f1 * wt, f2 * wt, f3 * wt)
                             rr = rr + Int32(6)
                     else:
                         acc = cute.make_rmem_tensor((128,), Float32)
@@ -2480,41 +2842,29 @@ class Bvt33WsFc2M128Kernel:
                             + Int64(n128_m << Int32(7))
                         ) * Int64(2)
                         cb = warp * Int32(64) + t_id * Int32(2)
-                        rsa0 = cute.make_rmem_tensor((4,), Float32)
-                        rsa1 = cute.make_rmem_tensor((4,), Float32)
-                        rsb0 = cute.make_rmem_tensor((4,), Float32)
-                        rsb1 = cute.make_rmem_tensor((4,), Float32)
                         for ni in cutlass.range_constexpr(4):
                             c = cb + Int32(ni * 8)
-                            rsa0[ni] = b3_ld_nc_f16_as_f32(
-                                rs_base + Int64(c) * Int64(2)
+                            rsa0_v, rsa1_v = b3_unpack_h2_to_f32x2(
+                                b3_ld_nc_u32(rs_base + Int64(c) * Int64(2))
                             )
-                            rsa1[ni] = b3_ld_nc_f16_as_f32(
-                                rs_base + Int64(c + Int32(1)) * Int64(2)
+                            rsb0_v, rsb1_v = b3_unpack_h2_to_f32x2(
+                                b3_ld_nc_u32(rs_base + Int64(c + Int32(32)) * Int64(2))
                             )
-                            rsb0[ni] = b3_ld_nc_f16_as_f32(
-                                rs_base + Int64(c + Int32(32)) * Int64(2)
-                            )
-                            rsb1[ni] = b3_ld_nc_f16_as_f32(
-                                rs_base + Int64(c + Int32(33)) * Int64(2)
-                            )
-                        for mi in cutlass.range_constexpr(4):
-                            r0 = Int32(mi * 16) + g_id
-                            r1 = r0 + Int32(8)
-                            for ni in cutlass.range_constexpr(4):
-                                c = cb + Int32(ni * 8)
+                            for mi in cutlass.range_constexpr(4):
+                                r0 = Int32(mi * 16) + g_id
+                                r1 = r0 + Int32(8)
                                 oa = mi * 16 + ni * 4
                                 ob = (mi + 4) * 16 + ni * 4
                                 b3_st_shared_u32(
                                     s_a + Uint32((r0 * Int32(128) + c) * Int32(2)),
                                     b3_pack_f32x2_to_h2(
-                                        acc[oa + 0] * rsa0[ni], acc[oa + 1] * rsa1[ni]
+                                        acc[oa + 0] * rsa0_v, acc[oa + 1] * rsa1_v
                                     ),
                                 )
                                 b3_st_shared_u32(
                                     s_a + Uint32((r1 * Int32(128) + c) * Int32(2)),
                                     b3_pack_f32x2_to_h2(
-                                        acc[oa + 2] * rsa0[ni], acc[oa + 3] * rsa1[ni]
+                                        acc[oa + 2] * rsa0_v, acc[oa + 3] * rsa1_v
                                     ),
                                 )
                                 b3_st_shared_u32(
@@ -2523,7 +2873,7 @@ class Bvt33WsFc2M128Kernel:
                                         (r0 * Int32(128) + c + Int32(32)) * Int32(2)
                                     ),
                                     b3_pack_f32x2_to_h2(
-                                        acc[ob + 0] * rsb0[ni], acc[ob + 1] * rsb1[ni]
+                                        acc[ob + 0] * rsb0_v, acc[ob + 1] * rsb1_v
                                     ),
                                 )
                                 b3_st_shared_u32(
@@ -2532,9 +2882,10 @@ class Bvt33WsFc2M128Kernel:
                                         (r1 * Int32(128) + c + Int32(32)) * Int32(2)
                                     ),
                                     b3_pack_f32x2_to_h2(
-                                        acc[ob + 2] * rsb0[ni], acc[ob + 3] * rsb1[ni]
+                                        acc[ob + 2] * rsb0_v, acc[ob + 3] * rsb1_v
                                     ),
                                 )
+                            b3_warp_sched_fence()
                         b3_bar_arrive(6, 192)
                         b3_bar_sync(7, 64)
                         rr = warp
@@ -2555,10 +2906,7 @@ class Bvt33WsFc2M128Kernel:
                                     Int64(tok) * Int64(self.hidden)
                                     + Int64((n128_m << Int32(7)) + (lane << Int32(2)))
                                 ) * Int64(4)
-                                b33_red_add_f32(dst, f0 * wt)
-                                b33_red_add_f32(dst + Int64(4), f1 * wt)
-                                b33_red_add_f32(dst + Int64(8), f2 * wt)
-                                b33_red_add_f32(dst + Int64(12), f3 * wt)
+                                b33_red_add_v4_f32(dst, f0 * wt, f1 * wt, f2 * wt, f3 * wt)
                             rr = rr + Int32(6)
                 else:
                     if warp >= Int32(4):
@@ -2766,10 +3114,7 @@ class Bvt33WsFc2M128Kernel:
                                     Int64(tok) * Int64(self.hidden)
                                     + Int64((n128_m << Int32(7)) + (lane << Int32(2)))
                                 ) * Int64(4)
-                                b33_red_add_f32(dst, f0 * wt)
-                                b33_red_add_f32(dst + Int64(4), f1 * wt)
-                                b33_red_add_f32(dst + Int64(8), f2 * wt)
-                                b33_red_add_f32(dst + Int64(12), f3 * wt)
+                                b33_red_add_v4_f32(dst, f0 * wt, f1 * wt, f2 * wt, f3 * wt)
                             rr = rr + Int32(6)
                         b3_bar_arrive(5, 192)
                         b3_bar_sync(6, 192)
@@ -2796,10 +3141,7 @@ class Bvt33WsFc2M128Kernel:
                                     Int64(tok) * Int64(self.hidden)
                                     + Int64((n128_m << Int32(7)) + (lane << Int32(2)))
                                 ) * Int64(4)
-                                b33_red_add_f32(dst, f0 * wt)
-                                b33_red_add_f32(dst + Int64(4), f1 * wt)
-                                b33_red_add_f32(dst + Int64(8), f2 * wt)
-                                b33_red_add_f32(dst + Int64(12), f3 * wt)
+                                b33_red_add_v4_f32(dst, f0 * wt, f1 * wt, f2 * wt, f3 * wt)
                             rr = rr + Int32(6)
                     else:
                         acc = cute.make_rmem_tensor((128,), Float32)
@@ -2863,32 +3205,28 @@ class Bvt33WsFc2M128Kernel:
                             + Int64(n128_m << Int32(7))
                         ) * Int64(2)
                         cb = warp * Int32(32) + t_id * Int32(2)
-                        rs0 = cute.make_rmem_tensor((4,), Float32)
-                        rs1 = cute.make_rmem_tensor((4,), Float32)
                         for ni in cutlass.range_constexpr(4):
                             c = cb + Int32(ni * 8)
-                            rs0[ni] = b3_ld_nc_f16_as_f32(rs_base + Int64(c) * Int64(2))
-                            rs1[ni] = b3_ld_nc_f16_as_f32(
-                                rs_base + Int64(c + Int32(1)) * Int64(2)
+                            rs0_v, rs1_v = b3_unpack_h2_to_f32x2(
+                                b3_ld_nc_u32(rs_base + Int64(c) * Int64(2))
                             )
-                        for mi in cutlass.range_constexpr(4):
-                            r0 = Int32(mi * 16) + g_id
-                            r1 = r0 + Int32(8)
-                            for ni in cutlass.range_constexpr(4):
-                                c = cb + Int32(ni * 8)
+                            for mi in cutlass.range_constexpr(4):
+                                r0 = Int32(mi * 16) + g_id
+                                r1 = r0 + Int32(8)
                                 o = mi * 16 + ni * 4
                                 b3_st_shared_u32(
                                     s_a + Uint32((r0 * Int32(128) + c) * Int32(2)),
                                     b3_pack_f32x2_to_h2(
-                                        acc[o + 0] * rs0[ni], acc[o + 1] * rs1[ni]
+                                        acc[o + 0] * rs0_v, acc[o + 1] * rs1_v
                                     ),
                                 )
                                 b3_st_shared_u32(
                                     s_a + Uint32((r1 * Int32(128) + c) * Int32(2)),
                                     b3_pack_f32x2_to_h2(
-                                        acc[o + 2] * rs0[ni], acc[o + 3] * rs1[ni]
+                                        acc[o + 2] * rs0_v, acc[o + 3] * rs1_v
                                     ),
                                 )
+                            b3_warp_sched_fence()
                         b3_bar_arrive(6, 192)
                         b3_bar_sync(7, 128)
                         rr = warp
@@ -2909,30 +3247,31 @@ class Bvt33WsFc2M128Kernel:
                                     Int64(tok) * Int64(self.hidden)
                                     + Int64((n128_m << Int32(7)) + (lane << Int32(2)))
                                 ) * Int64(4)
-                                b33_red_add_f32(dst, f0 * wt)
-                                b33_red_add_f32(dst + Int64(4), f1 * wt)
-                                b33_red_add_f32(dst + Int64(8), f2 * wt)
-                                b33_red_add_f32(dst + Int64(12), f3 * wt)
+                                b33_red_add_v4_f32(dst, f0 * wt, f1 * wt, f2 * wt, f3 * wt)
                             rr = rr + Int32(6)
                         b3_bar_sync(5, 192)
-                        for mi in cutlass.range_constexpr(4):
-                            r0 = Int32(mi * 16) + g_id
-                            r1 = r0 + Int32(8)
-                            for ni in cutlass.range_constexpr(4):
-                                c = cb + Int32(ni * 8)
+                        for ni in cutlass.range_constexpr(4):
+                            c = cb + Int32(ni * 8)
+                            rs0_v, rs1_v = b3_unpack_h2_to_f32x2(
+                                b3_ld_nc_u32(rs_base + Int64(c) * Int64(2))
+                            )
+                            for mi in cutlass.range_constexpr(4):
+                                r0 = Int32(mi * 16) + g_id
+                                r1 = r0 + Int32(8)
                                 o = (mi + 4) * 16 + ni * 4
                                 b3_st_shared_u32(
                                     s_a + Uint32((r0 * Int32(128) + c) * Int32(2)),
                                     b3_pack_f32x2_to_h2(
-                                        acc[o + 0] * rs0[ni], acc[o + 1] * rs1[ni]
+                                        acc[o + 0] * rs0_v, acc[o + 1] * rs1_v
                                     ),
                                 )
                                 b3_st_shared_u32(
                                     s_a + Uint32((r1 * Int32(128) + c) * Int32(2)),
                                     b3_pack_f32x2_to_h2(
-                                        acc[o + 2] * rs0[ni], acc[o + 3] * rs1[ni]
+                                        acc[o + 2] * rs0_v, acc[o + 3] * rs1_v
                                     ),
                                 )
+                            b3_warp_sched_fence()
                         b3_bar_arrive(6, 192)
                         b3_bar_sync(7, 128)
                         cnt1 = t_cnt_m - Int32(64)
@@ -2958,10 +3297,7 @@ class Bvt33WsFc2M128Kernel:
                                     Int64(tok) * Int64(self.hidden)
                                     + Int64((n128_m << Int32(7)) + (lane << Int32(2)))
                                 ) * Int64(4)
-                                b33_red_add_f32(dst, f0 * wt)
-                                b33_red_add_f32(dst + Int64(4), f1 * wt)
-                                b33_red_add_f32(dst + Int64(8), f2 * wt)
-                                b33_red_add_f32(dst + Int64(12), f3 * wt)
+                                b33_red_add_v4_f32(dst, f0 * wt, f1 * wt, f2 * wt, f3 * wt)
                             rr = rr + Int32(6)
                 cute.arch.sync_threads()
         if cutlass.const_expr(self.use_pdl):

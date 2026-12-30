@@ -1494,6 +1494,9 @@ __all__ = [
     "b33_ld_na_evict_u32",
     "b33_ld_na_evict_v2_u32",
     "b33_ld_na_evict_v4_u32",
+    "b33_ld_na_u32",
+    "b33_ld_na_v2_u32",
+    "b33_ld_na_v4_u32",
     "b33_ld_nc_v4_u32",
     "b33_ld_shared_u16",
     "b33_mma_4x_e4m3_sfb127",
@@ -1504,6 +1507,8 @@ __all__ = [
     "RATE_450_DUAL2",
     "RATE_500_DUAL2",
     "b33_red_add_f32",
+    "b33_red_add_v2_f32",
+    "b33_red_add_v4_f32",
     "b33_st_shared_v2_u32",
     "b33_st_shared_v4_u32",
     "b33_ue8m0_to_f32",
@@ -1666,26 +1671,45 @@ def _ld_u32_ring(
     idx: Int32,
     l2_policy: Uint64,
     use_noalloc: cutlass.Constexpr[bool],
+    evict_first: cutlass.Constexpr[bool] = True,
 ) -> Uint32:
     addr = ring_ptr + (Int64(idx) << Int64(2))
-    if cutlass.const_expr(use_noalloc):
+    if cutlass.const_expr(use_noalloc and evict_first):
         return b33_ld_na_evict_u32(addr, l2_policy)
+    if cutlass.const_expr(use_noalloc):
+        return b33_ld_na_u32(addr)
     return b3_ld_cs_u32(addr)
 
 
 @cute.jit
-def _ld_v2_ring(ring_ptr: Int64, idx: Int32, l2_policy: Uint64, use_noalloc: cutlass.Constexpr[bool]):
+def _ld_v2_ring(
+    ring_ptr: Int64,
+    idx: Int32,
+    l2_policy: Uint64,
+    use_noalloc: cutlass.Constexpr[bool],
+    evict_first: cutlass.Constexpr[bool] = True,
+):
     addr = ring_ptr + (Int64(idx) << Int64(2))
-    if cutlass.const_expr(use_noalloc):
+    if cutlass.const_expr(use_noalloc and evict_first):
         return b33_ld_na_evict_v2_u32(addr, l2_policy)
+    if cutlass.const_expr(use_noalloc):
+        return b33_ld_na_v2_u32(addr)
     return b3_ld_cs_v2_u32(addr)
 
 
 @cute.jit
-def _ld_v4_ring(ring_ptr: Int64, idx: Int32, l2_policy: Uint64, use_noalloc: cutlass.Constexpr[bool]):
+def _ld_v4_ring(
+    ring_ptr: Int64,
+    idx: Int32,
+    l2_policy: Uint64,
+    use_noalloc: cutlass.Constexpr[bool],
+    evict_first: cutlass.Constexpr[bool] = True,
+):
     addr = ring_ptr + (Int64(idx) << Int64(2))
-    if cutlass.const_expr(use_noalloc):
+    if cutlass.const_expr(use_noalloc and evict_first):
         return b33_ld_na_evict_v4_u32(addr, l2_policy)
+    if cutlass.const_expr(use_noalloc):
+        return b33_ld_na_v4_u32(addr)
     return b3_ld_cs_v4_u32(addr)
 
 
@@ -1916,6 +1940,7 @@ def bvt33_load_n32k64_const(
     rate: cutlass.Constexpr[int],
     l2_policy: Uint64,
     use_noalloc: cutlass.Constexpr[bool] = True,
+    evict_first: cutlass.Constexpr[bool] = True,
 ):
     """Coalesced warp-striped (N32, K64) superblock load + 1 early shfl.sync.idx.b32 halo grab.
 
@@ -1929,87 +1954,8 @@ def bvt33_load_n32k64_const(
     Returns (sl_a, sl_b) where sl_a is bit-0 aligned for k32_a and sl_b is bit-0 (even k_step)
     or bit-16 (odd k_step) aligned for independent k32_b.
     """
-    r = int(rate)
-    l64 = Int64(lane)
-    src_lane = (lane & Int32(0x1C)) | ((lane + Int32(1)) & Int32(3))
-    if cutlass.const_expr(r == RATE_150):
-        # k_step=3 (odd, m=1): W=(w0, w1, w2)
-        if cutlass.const_expr(use_noalloc):
-            w0, w1 = b33_ld_na_evict_v2_u32(sb_ptr + (l64 << Int64(3)), l2_policy)
-            w2 = b33_ld_na_evict_u32(sb_ptr + Int64(256) + (l64 << Int64(2)), l2_policy)
-        else:
-            w0, w1 = b3_ld_cs_v2_u32(sb_ptr + (l64 << Int64(3)))
-            w2 = b3_ld_cs_u32(sb_ptr + Int64(256) + (l64 << Int64(2)))
-        ab0 = b3_prmt(w0, w1, Uint32(0x7610))
-        halo_ab = b33_shfl_idx_u32(ab0, src_lane)
-        a1 = b3_prmt(w1, halo_ab, Uint32(0x5410))
-        halo_b = halo_ab >> Uint32(16)
-        return (w0, a1), (w1, w2, halo_b)
-    elif cutlass.const_expr(r == RATE_200):
-        # k_step=4 (even, h=2): W=(w0, w1, w2, w3)
-        if cutlass.const_expr(use_noalloc):
-            w0, w1, w2, w3 = b33_ld_na_evict_v4_u32(sb_ptr + (l64 << Int64(4)), l2_policy)
-        else:
-            w0, w1, w2, w3 = b3_ld_cs_v4_u32(sb_ptr + (l64 << Int64(4)))
-        ab0 = b3_prmt(w0, w2, Uint32(0x5410))
-        halo_ab = b33_shfl_idx_u32(ab0, src_lane)
-        halo_a = halo_ab & Uint32(0xFFFF)
-        halo_b = halo_ab >> Uint32(16)
-        return (w0, w1, halo_a), (w2, w3, halo_b)
-    elif cutlass.const_expr(r == RATE_250):
-        # k_step=5 (odd, m=2): W=(w0, w1, w2, w3, w4)
-        if cutlass.const_expr(use_noalloc):
-            w0, w1, w2, w3 = b33_ld_na_evict_v4_u32(sb_ptr + (l64 << Int64(4)), l2_policy)
-            w4 = b33_ld_na_evict_u32(sb_ptr + Int64(512) + (l64 << Int64(2)), l2_policy)
-        else:
-            w0, w1, w2, w3 = b3_ld_cs_v4_u32(sb_ptr + (l64 << Int64(4)))
-            w4 = b3_ld_cs_u32(sb_ptr + Int64(512) + (l64 << Int64(2)))
-        ab0 = b3_prmt(w0, w2, Uint32(0x7610))
-        halo_ab = b33_shfl_idx_u32(ab0, src_lane)
-        a2 = b3_prmt(w2, halo_ab, Uint32(0x5410))
-        halo_b = halo_ab >> Uint32(16)
-        return (w0, w1, a2), (w2, w3, w4, halo_b)
-    elif cutlass.const_expr(r == RATE_300):
-        # k_step=6 (even, h=3): W=(w0, w1, w2, w3, w4, w5)
-        if cutlass.const_expr(use_noalloc):
-            w0, w1, w2, w3 = b33_ld_na_evict_v4_u32(sb_ptr + (l64 << Int64(4)), l2_policy)
-            w4, w5 = b33_ld_na_evict_v2_u32(sb_ptr + Int64(512) + (l64 << Int64(3)), l2_policy)
-        else:
-            w0, w1, w2, w3 = b3_ld_cs_v4_u32(sb_ptr + (l64 << Int64(4)))
-            w4, w5 = b3_ld_cs_v2_u32(sb_ptr + Int64(512) + (l64 << Int64(3)))
-        ab0 = b3_prmt(w0, w3, Uint32(0x5410))
-        halo_ab = b33_shfl_idx_u32(ab0, src_lane)
-        halo_a = halo_ab & Uint32(0xFFFF)
-        halo_b = halo_ab >> Uint32(16)
-        return (w0, w1, w2, halo_a), (w3, w4, w5, halo_b)
-    elif cutlass.const_expr(r == RATE_350):
-        # k_step=7 (odd, m=3): W=(w0, w1, w2, w3, w4, w5, w6)
-        if cutlass.const_expr(use_noalloc):
-            w0, w1, w2, w3 = b33_ld_na_evict_v4_u32(sb_ptr + (l64 << Int64(4)), l2_policy)
-            w4, w5 = b33_ld_na_evict_v2_u32(sb_ptr + Int64(512) + (l64 << Int64(3)), l2_policy)
-            w6 = b33_ld_na_evict_u32(sb_ptr + Int64(768) + (l64 << Int64(2)), l2_policy)
-        else:
-            w0, w1, w2, w3 = b3_ld_cs_v4_u32(sb_ptr + (l64 << Int64(4)))
-            w4, w5 = b3_ld_cs_v2_u32(sb_ptr + Int64(512) + (l64 << Int64(3)))
-            w6 = b3_ld_cs_u32(sb_ptr + Int64(768) + (l64 << Int64(2)))
-        ab0 = b3_prmt(w0, w3, Uint32(0x7610))
-        halo_ab = b33_shfl_idx_u32(ab0, src_lane)
-        a3 = b3_prmt(w3, halo_ab, Uint32(0x5410))
-        halo_b = halo_ab >> Uint32(16)
-        return (w0, w1, w2, a3), (w3, w4, w5, w6, halo_b)
-    else:
-        # RATE_400_RAW: k_step=8 (even, h=4): W=(w0..w7)
-        if cutlass.const_expr(use_noalloc):
-            w0, w1, w2, w3 = b33_ld_na_evict_v4_u32(sb_ptr + (l64 << Int64(4)), l2_policy)
-            w4, w5, w6, w7 = b33_ld_na_evict_v4_u32(sb_ptr + Int64(512) + (l64 << Int64(4)), l2_policy)
-        else:
-            w0, w1, w2, w3 = b3_ld_cs_v4_u32(sb_ptr + (l64 << Int64(4)))
-            w4, w5, w6, w7 = b3_ld_cs_v4_u32(sb_ptr + Int64(512) + (l64 << Int64(4)))
-        ab0 = b3_prmt(w0, w4, Uint32(0x5410))
-        halo_ab = b33_shfl_idx_u32(ab0, src_lane)
-        halo_a = halo_ab & Uint32(0xFFFF)
-        halo_b = halo_ab >> Uint32(16)
-        return (w0, w1, w2, w3, halo_a), (w4, w5, w6, w7, halo_b)
+    raw = bvt33_ldg_n32k64_raw(sb_ptr, lane, rate, l2_policy, use_noalloc, evict_first)
+    return bvt33_halo_n32k64_const(raw, lane, rate)
 
 
 @cute.jit

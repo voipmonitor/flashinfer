@@ -108,7 +108,7 @@ from b12x.moe._shared.p8.bvt33.lut import (
     validate_pair8k_expert_rates,
 )
 
-BVT33_COMPILE_VERSION = 42
+BVT33_COMPILE_VERSION = 44
 _SM120_MAX_SMEM_BYTES = 99 * 1024
 BVT33_PROGRAM_FACTORY = __name__ + ":compile_bvt33_programs"
 
@@ -139,13 +139,13 @@ class Bvt33ProgramSpec:
     tile_layout: str = "n16k128"
     rate_s_bits_packed: int = N32K64_DEFAULT_SBITS_PACKED
     use_pdl: bool = True
-    use_noalloc: bool = False
+    use_noalloc: bool = True
     dec_w1_pre_expand_x: bool = False
     m16_w2_ctas_per_sm: int = 6
     m16_w2_max_regs: int = 80
     regime0_max_r: int = 48
     regime1_max_m: int = 1024
-    m16_w1_4w_min_m: int = 32
+    m16_w1_4w_min_m: int = 48
     is_v9_e2m1: bool = True
     is_bvt32: bool = True
     is_bvt33_pair8k: bool = True
@@ -1117,13 +1117,13 @@ class Bvt33Pair8kNativeTPMoE:
         sign_xor_mode: str | None = None,
         tile_layout: str | None = None,
         use_pdl: bool = True,
-        use_noalloc: bool = False,
+        use_noalloc: bool = True,
         dec_w1_pre_expand_x: bool = False,
         m16_w2_ctas_per_sm: int = 6,
         m16_w2_max_regs: int = 80,
         regime0_max_r: int = 48,
         regime1_max_m: int = 1024,
-        m16_w1_4w_min_m: int = 32,
+        m16_w1_4w_min_m: int = 48,
         deterministic_prefill: bool = False,
     ):
         self.layer = int(layer)
@@ -1846,8 +1846,8 @@ class Bvt33Pair8kNativeTPMoE:
                     split_k_w1 = int(force_dec_split_k)
                     if split_k_w1 <= 0 and self.tile_layout in ("hyb_4x32", "hyb_n32k64") and R <= 16 and rep_w1 == 1:
                         gx = (self.intermediate + 31) // 32
-                        if is_int8 and (self.hidden // 64) >= 8:
-                            # Exact 0-ULP associative Int32 Split-K: fill 1 wave (<= 5 CTAs/SM) to eliminate tail waves!
+                        if (is_int8 or self.tile_layout == "hyb_n32k64") and (self.hidden // 64) >= 8:
+                            # Exact 0-ULP associative Split-K: fill 1 wave (<= 5 CTAs/SM) to eliminate tail waves!
                             if gx * R * 4 <= eff_sms * 5:
                                 split_k_w1 = 4
                             elif gx * R * 2 <= eff_sms * 5:
