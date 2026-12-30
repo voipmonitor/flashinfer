@@ -2487,3 +2487,120 @@ def test_bvt33_hyb_int8_kimi_situ_e896_topk16_cuda():
     rt(x160, w160, ids160, out160, scratch=scratch)
     torch.cuda.synchronize()
     assert torch.isfinite(out160).all() and out160.abs().max().item() > 0.0
+
+
+@pytest.mark.skipif(not _is_sm12x(), reason="Requires Blackwell SM120/SM121 GPU")
+def test_bvt33_hyb_e4m3_regime0_fp16_overflow_guard_cuda():
+    """Regression test: HYB-E4M3 (|w|<=64) Regime 0 DecW1/DecW2 must never FP16-overflow to NaN/Inf.
+
+    Before pre-scaling E4M3 activations by 2^-5 in b33_e4m3x8_to_h2x4_unscaled and power-of-two
+    normalizing s_x_h2 in Bvt33DecW2FusedH128Kernel, single-channel outliers after FWHT128 quantized
+    to E4M3=+-448 across all 32 lanes, causing 4*448*64=114,688 > 65,504 (FP16 Inf -> Inf-Inf=NaN)
+    in Regime 0 while Regime 1 (FP32 QMMA) remained finite.
+    """
+    from b12x.moe._shared.p8.bvt33.lut import build_canonical_hyb8k_d2_u16
+
+    dev = torch.device("cuda:0")
+    lut_hyb = torch.from_numpy(build_canonical_hyb8k_d2_u16().copy())
+    hidden, inter, experts, topk = 512, 256, 8, 4
+    w1_rows = 2 * inter
+    n_k64_w1, n_n32_w1 = hidden // 64, w1_rows // 32
+    n_k64_w2, n_n32_w2 = inter // 64, hidden // 32
+    rates = [BVT33_RATES[e % len(BVT33_RATES)] for e in range(experts)]
+    torch.manual_seed(44800)
+    w1_chunks, w2_chunks, w1_offs, w2_offs = [], [], [], []
+    c1 = c2 = 0
+    for r in rates:
+        sb = N32K64_RATE_SB_BYTES[r]
+        nb1, nb2 = n_n32_w1 * n_k64_w1 * sb, n_n32_w2 * n_k64_w2 * sb
+        w1_offs.append(c1); w2_offs.append(c2)
+        w1_chunks.append(torch.randint(0, 256, (nb1,), dtype=torch.uint8))
+        w2_chunks.append(torch.randint(0, 256, (nb2,), dtype=torch.uint8))
+        c1 += nb1; c2 += nb2
+    tensors = {
+        "w1_codes": torch.cat(w1_chunks),
+        "w1_expert_offsets": torch.tensor(w1_offs, dtype=torch.int64),
+        "w1_expert_rates": torch.tensor(rates, dtype=torch.uint8),
+        "w1_row_scales": torch.full((experts, w1_rows), 0.01, dtype=torch.float16),
+        "w2_codes": torch.cat(w2_chunks),
+        "w2_expert_offsets": torch.tensor(w2_offs, dtype=torch.int64),
+        "w2_expert_rates": torch.tensor(rates, dtype=torch.uint8),
+        "w2_row_scales": torch.full((experts, hidden), 0.01, dtype=torch.float16),
+        "codebook_lut_u16": lut_hyb,
+    }
+    meta = {
+        "codebook": "bvt33-pair8k-e4m3",
+        "alphabet": "e4m3",
+        "tile_layout": "hyb_n32k64",
+        "sign_xor_mode": "hash_msb_d2",
+        "rate_ids": "0,1,3,5,6,7",
+        "rate_k_step": "3,4,5,6,7,8",
+        "rate_s_bits": "11,11,11,10,9,8",
+        "gated": "1",
+        "activation": "silu",
+        "apply_h128_in": "1",
+        "apply_h128_mid": "1",
+        "num_experts": str(experts),
+        "hidden_size": str(hidden),
+        "local_intermediate_size": str(inter),
+        "tp_size": "2",
+        "rank": "0",
+        "layer": "0",
+    }
+    rt = Bvt33Pair8kNativeTPMoE(
+        tensors,
+        meta,
+        layer=0,
+        tp_rank=0,
+        world_size=2,
+        device=dev,
+        topk=topk,
+        hidden=hidden,
+        intermediate=inter,
+        gated=True,
+        activation="silu",
+        swiglu_limit=0.0,
+        regime1_max_m=128,
+        use_pdl=True,
+    )
+    progs = compile_bvt33_programs(rt.program_spec, 16, 0)
+    rt.install_compiled_programs(progs, 16, None)
+    scratch = torch.empty(
+        bvt33_capacity_scratch_nbytes(rt.program_spec, 16),
+        dtype=torch.uint8,
+        device=dev,
+    )
+    # 1) Single-channel outlier per 128-block -> all 32 lanes quantize to E4M3=+-448
+    amp = 1.74 * (128.0**0.5)
+    for m_tok in (1, 2, 5, 6):
+        x = torch.zeros((m_tok, hidden), dtype=torch.bfloat16, device=dev)
+        x[:, 0::128] = amp
+        ids = torch.randint(0, experts, (m_tok, topk), dtype=torch.int32, device=dev)
+        wts = torch.full((m_tok, topk), 1.0 / topk, dtype=torch.float32, device=dev)
+        y0 = torch.empty((m_tok, hidden), dtype=torch.bfloat16, device=dev)
+        y1 = torch.empty((m_tok, hidden), dtype=torch.bfloat16, device=dev)
+        rt(x, wts, ids, y0, scratch=scratch, force_regime=0)
+        rt(x, wts, ids, y1, scratch=scratch, force_regime=1)
+        torch.cuda.synchronize()
+        assert torch.isfinite(y0).all(), f"Regime 0 non-finite on E4M3=448 outlier at M={m_tok}"
+        assert torch.isfinite(y1).all(), f"Regime 1 non-finite on E4M3=448 outlier at M={m_tok}"
+        cos = torch.nn.functional.cosine_similarity(
+            y0.float().flatten(), y1.float().flatten(), dim=0
+        ).item()
+        assert cos > 0.99, f"Regime 0 vs 1 drift on E4M3=448 outlier at M={m_tok}: cos={cos:.6f}"
+    # 2) Large uncapped SwiGLU activation stressing DecW2 s_x_h2 power-of-two normalization
+    x_big = torch.randn((2, hidden), dtype=torch.bfloat16, device=dev) * 25.0
+    ids2 = torch.randint(0, experts, (2, topk), dtype=torch.int32, device=dev)
+    wts2 = torch.full((2, topk), 1.0 / topk, dtype=torch.float32, device=dev)
+    y0_b = torch.empty((2, hidden), dtype=torch.bfloat16, device=dev)
+    y1_b = torch.empty((2, hidden), dtype=torch.bfloat16, device=dev)
+    rt(x_big, wts2, ids2, y0_b, scratch=scratch, force_regime=0)
+    rt(x_big, wts2, ids2, y1_b, scratch=scratch, force_regime=1)
+    torch.cuda.synchronize()
+    assert torch.isfinite(y0_b).all() and torch.isfinite(y1_b).all()
+    assert (
+        torch.nn.functional.cosine_similarity(
+            y0_b.float().flatten(), y1_b.float().flatten(), dim=0
+        ).item()
+        > 0.99
+    )
